@@ -661,6 +661,24 @@ impl FjallStorage {
     }
 
     pub(crate) fn deactivate_subscription(&self, subscription_id: SubscriptionId) -> Result<bool> {
+        self.deactivate_subscription_inner(subscription_id, None)
+    }
+
+    /// 仅当订阅仍处于激活状态且代次与 `expected_generation` 一致时停用订阅，
+    /// 防止自动清理失效设备期间误删用户并发重新提交的新订阅
+    pub(crate) fn deactivate_subscription_if_generation(
+        &self,
+        subscription_id: SubscriptionId,
+        expected_generation: u64,
+    ) -> Result<bool> {
+        self.deactivate_subscription_inner(subscription_id, Some(expected_generation))
+    }
+
+    fn deactivate_subscription_inner(
+        &self,
+        subscription_id: SubscriptionId,
+        expected_generation: Option<u64>,
+    ) -> Result<bool> {
         let _lock = self
             .subscription_lock
             .lock()
@@ -672,6 +690,11 @@ impl FjallStorage {
         else {
             return Ok(false);
         };
+        if let Some(expected) = expected_generation
+            && (!record.active || record.generation != expected)
+        {
+            return Ok(false);
+        }
         let old = self.compiled_subscription(subscription_id)?;
         record.active = false;
         record.generation = record.generation.saturating_add(1);

@@ -80,6 +80,10 @@ pub(crate) struct Config {
     pub(crate) bark_call: bool,
     /// 可选 Bark 通知图标 HTTPS 地址（用于推送体中的 `icon` 字段）
     pub(crate) bark_icon_url: Option<String>,
+    /// 单次 Bark 推送 HTTP 请求超时秒数（默认 8 秒，范围 `1..=60`；地震倒计时仍保持短超时）
+    pub(crate) bark_timeout_seconds: u64,
+    /// 同一订阅连续收到 Bark 明确 `device token invalid` / `failed to get device token` 400 错误达到该次数后自动注销订阅（0 表示关闭，范围 `0..=100`）
+    pub(crate) bark_auto_prune_invalid_after: u32,
     pub(crate) alert_detail_base_url: String,
     pub(crate) alert_signing_key: SecretString,
     pub(crate) incident_retention_days: u64,
@@ -88,6 +92,10 @@ pub(crate) struct Config {
     pub(crate) notification_context_retention_days: u64,
     /// 是否启用历史 FAN Studio 通道（上游多源已停运，默认关闭）
     pub(crate) fanstudio_enabled: bool,
+    /// 是否启用 Huania 直连 ICL 轮询通道（默认开启；海外部署跨境超时时可设为 `false` 关闭）
+    pub(crate) huania_enabled: bool,
+    /// Huania 地震预警 HTTP 轮询间隔秒数（默认 1 秒，范围 `1..=60`）
+    pub(crate) huania_poll_seconds: u64,
     /// 是否启用 Jian Project 多源通道（默认开启）
     pub(crate) jian_enabled: bool,
     /// Jian Project 主 WebSocket 聚合地址（必须使用 `/all` 路径）
@@ -172,6 +180,8 @@ impl Config {
             bark_group: env_string("BARK_GROUP", "灾害预警"),
             bark_call: env_bool("BARK_CALL", true)?,
             bark_icon_url: env_optional_string("BARK_ICON_URL"),
+            bark_timeout_seconds: env_parse("BARK_TIMEOUT_SECONDS", 8)?,
+            bark_auto_prune_invalid_after: env_parse("BARK_AUTO_PRUNE_INVALID_AFTER", 0)?,
             alert_detail_base_url: required_env_string("ALERT_DETAIL_BASE_URL")?,
             alert_signing_key: required_env_secret("ALERT_SIGNING_KEY")?,
             incident_retention_days: env_parse("INCIDENT_RETENTION_DAYS", 180)?,
@@ -182,6 +192,8 @@ impl Config {
                 365,
             )?,
             fanstudio_enabled: env_bool("FANSTUDIO_ENABLED", false)?,
+            huania_enabled: env_bool("HUANIA_ENABLED", true)?,
+            huania_poll_seconds: env_parse("HUANIA_POLL_SECONDS", 1)?,
             jian_enabled: env_bool("JIAN_ENABLED", true)?,
             jian_primary_websocket_url: env_string(
                 "JIAN_PRIMARY_WEBSOCKET_URL",
@@ -290,6 +302,15 @@ impl Config {
         }
         if let Some(icon_url) = &self.bark_icon_url {
             validate_http_url("BARK_ICON_URL", icon_url)?;
+        }
+        if self.bark_timeout_seconds == 0 || self.bark_timeout_seconds > 60 {
+            bail!("BARK_TIMEOUT_SECONDS must be in 1..=60");
+        }
+        if self.bark_auto_prune_invalid_after > 100 {
+            bail!("BARK_AUTO_PRUNE_INVALID_AFTER must be in 0..=100");
+        }
+        if self.huania_poll_seconds == 0 || self.huania_poll_seconds > 60 {
+            bail!("HUANIA_POLL_SECONDS must be in 1..=60");
         }
         validate_public_base_url("ALERT_DETAIL_BASE_URL", &self.alert_detail_base_url)?;
         if self.incident_retention_days == 0 || self.incident_retention_days > 3_650 {

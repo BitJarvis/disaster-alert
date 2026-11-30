@@ -36,6 +36,8 @@ const DELIVERY_SHARDS: u64 = 64;
 const MAX_RETRY_ATTEMPTS: u16 = 12;
 const MAX_RETRY_AGE_MS: i64 = 24 * 60 * 60 * 1_000;
 const COUNTDOWN_COMMAND_CAPACITY: usize = 4_096;
+/// 连续设备 Token 失效追踪表容量上限，防止极端场景下内存无界增长
+const MAX_INVALID_TOKEN_STREAK_ENTRIES: usize = 10_000;
 
 #[derive(Clone)]
 pub(crate) struct EventRuntime {
@@ -51,6 +53,10 @@ struct RuntimeInner {
     runtime_status: RuntimeStatus,
     p_wave_km_s: f64,
     s_wave_km_s: f64,
+    /// 连续收到 Bark 明确 `device token invalid` 400 错误达到该阈值后自动停用订阅（0 表示关闭）
+    auto_prune_invalid_after: u32,
+    /// 记录 `(subscription_id, generation)` 连续收到设备 Token 失效错误的次数
+    invalid_token_streaks: Mutex<HashMap<(u64, u64), u32>>,
     closing: AtomicBool,
     event_stopped: AtomicBool,
     match_stopped: AtomicBool,
@@ -144,6 +150,8 @@ impl EventRuntime {
                 runtime_status,
                 p_wave_km_s: config.p_wave_km_s,
                 s_wave_km_s: config.s_wave_km_s,
+                auto_prune_invalid_after: config.bark_auto_prune_invalid_after,
+                invalid_token_streaks: Mutex::new(HashMap::new()),
                 closing: AtomicBool::new(false),
                 event_stopped: AtomicBool::new(false),
                 match_stopped: AtomicBool::new(false),
@@ -192,6 +200,8 @@ impl EventRuntime {
                 runtime_status: runtime_status.clone(),
                 p_wave_km_s: 6.0,
                 s_wave_km_s: 3.5,
+                auto_prune_invalid_after: 0,
+                invalid_token_streaks: Mutex::new(HashMap::new()),
                 closing: AtomicBool::new(false),
                 event_stopped: AtomicBool::new(false),
                 match_stopped: AtomicBool::new(false),
@@ -218,6 +228,14 @@ impl EventRuntime {
                 next_countdown_id: AtomicU64::new(1),
             }),
         })
+    }
+
+    #[cfg(test)]
+    fn with_auto_prune_invalid_after(mut self, threshold: u32) -> Result<Self> {
+        Arc::get_mut(&mut self.inner)
+            .context("test runtime should have unique ownership")?
+            .auto_prune_invalid_after = threshold;
+        Ok(self)
     }
 
     #[cfg(feature = "benchmarks")]
@@ -697,10 +715,11 @@ impl EventRuntime {
                 );
                 continue;
             }
-            match self
+            let result = self
                 .deliver_row_locked(event, &row, batch, row_index_u32)
-                .await
-            {
+                .await;
+            self.handle_invalid_token_outcome(&row, &result).await;
+            match result {
                 Ok(Some(success)) => outcome.successes.push(success),
                 Ok(None) => outcome.skipped_rows.push(row_index_u32),
                 Err(error) if !error.is_permanent() => {
@@ -1126,6 +1145,7 @@ impl EventRuntime {
         let result = self
             .deliver_row_locked(&event, &row, &batch, retry.row_index)
             .await;
+        self.handle_invalid_token_outcome(&row, &result).await;
         let now_ms = try_now_millis()?;
         match result {
             Ok(success) => {
@@ -1295,6 +1315,94 @@ impl EventRuntime {
             row_index,
             row: *row,
         }))
+    }
+
+    /// 跟踪同一订阅代次连续收到 Bark 设备 Token 失效错误的次数，
+    /// 达到 `BARK_AUTO_PRUNE_INVALID_AFTER` 后按代次原子停用该僵尸订阅
+    async fn handle_invalid_token_outcome(
+        &self,
+        row: &DeliveryRow,
+        result: &std::result::Result<Option<DeliverySuccess>, BarkDeliveryError>,
+    ) {
+        let threshold = self.inner.auto_prune_invalid_after;
+        if threshold == 0 {
+            return;
+        }
+        let key = (row.subscription_id.0, row.generation);
+        match result {
+            Ok(Some(_)) => {
+                let mut streaks = self
+                    .inner
+                    .invalid_token_streaks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                streaks.remove(&key);
+            }
+            Ok(None) => {}
+            Err(error) if error.is_invalid_device_token() => {
+                let consecutive_failures = {
+                    let mut streaks = self
+                        .inner
+                        .invalid_token_streaks
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if streaks.len() >= MAX_INVALID_TOKEN_STREAK_ENTRIES
+                        && !streaks.contains_key(&key)
+                    {
+                        streaks.clear();
+                    }
+                    let count = streaks.entry(key).or_insert(0);
+                    *count = count.saturating_add(1);
+                    let current = *count;
+                    if current >= threshold {
+                        streaks.remove(&key);
+                    }
+                    current
+                };
+                if consecutive_failures < threshold {
+                    return;
+                }
+                let storage = self.inner.storage.clone();
+                let subscription_id = row.subscription_id;
+                let generation = row.generation;
+                match tokio::task::spawn_blocking(move || {
+                    storage.deactivate_subscription_if_generation(subscription_id, generation)
+                })
+                .await
+                {
+                    Ok(Ok(true)) => {
+                        tracing::warn!(
+                            event = "subscription.auto_pruned_invalid_token",
+                            destination_id = row.destination_id.0,
+                            subscription_id = subscription_id.0,
+                            generation,
+                            consecutive_failures,
+                            "subscription.auto_pruned_invalid_token"
+                        );
+                    }
+                    Ok(Ok(false)) => {}
+                    Ok(Err(prune_error)) => {
+                        tracing::warn!(
+                            event = "subscription.auto_prune_failed",
+                            destination_id = row.destination_id.0,
+                            subscription_id = subscription_id.0,
+                            error = ?prune_error,
+                            "subscription.auto_prune_failed"
+                        );
+                    }
+                    Err(join_error) => {
+                        tracing::warn!(
+                            event = "subscription.auto_prune_task_failed",
+                            destination_id = row.destination_id.0,
+                            subscription_id = subscription_id.0,
+                            error = ?join_error,
+                            "subscription.auto_prune_task_failed"
+                        );
+                    }
+                }
+            }
+            Err(_) => {}
+        }
     }
 
     fn alert_timing(
@@ -1911,5 +2019,109 @@ mod tests {
                 intensity_cent: 100,
             }],
         }
+    }
+
+    #[tokio::test]
+    async fn auto_prune_deactivates_subscription_only_after_consecutive_invalid_token_failures()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let storage = Storage::open(dir.path().join("fjall"))?;
+        let notifier = BarkNotifier::new(
+            vec!["https://api.day.app".to_string()],
+            4,
+            4,
+            crate::delivery::BarkPushConfig::new(None, 10, "test".to_string(), false),
+        )?;
+        let links = NotificationLinkService::for_test(&storage);
+        let runtime = EventRuntime::for_test(storage.clone(), notifier, links)?
+            .with_auto_prune_invalid_after(2)?;
+        let stored = storage
+            .inner()
+            .store_subscription(test_subscription("https://api.day.app", "invalidKey"))?;
+        let row = DeliveryRow {
+            destination_id: stored.destination_id,
+            subscription_id: stored.id,
+            generation: stored.generation,
+            target_ordinal: 0,
+            match_kind: 1,
+            interruption_level: InterruptionLevel::Active,
+            distance_m: 1_000,
+            intensity_cent: 100,
+        };
+
+        // 1. 普通 Permanent 错误不会触发自动清理
+        let generic_permanent: std::result::Result<Option<DeliverySuccess>, BarkDeliveryError> =
+            Err(BarkDeliveryError::permanent(anyhow::anyhow!(
+                "Bark push failed: HTTP 400 (invalid payload)"
+            )));
+        runtime
+            .handle_invalid_token_outcome(&row, &generic_permanent)
+            .await;
+        runtime
+            .handle_invalid_token_outcome(&row, &generic_permanent)
+            .await;
+        anyhow::ensure!(
+            storage
+                .inner()
+                .stored_subscription(stored.id)?
+                .is_some_and(|record| record.active)
+        );
+
+        // 2. 首次设备 Token 失效不注销；随后一次成功推送会清零连续计数
+        let invalid_token: std::result::Result<Option<DeliverySuccess>, BarkDeliveryError> = Err(
+            BarkDeliveryError::invalid_device_token(anyhow::anyhow!(
+                "Bark push failed: HTTP 400 (application code 400: failed to get device token: device token invalid)"
+            )),
+        );
+        runtime
+            .handle_invalid_token_outcome(&row, &invalid_token)
+            .await;
+        anyhow::ensure!(
+            storage
+                .inner()
+                .stored_subscription(stored.id)?
+                .is_some_and(|record| record.active)
+        );
+        let delivered = Ok(Some(DeliverySuccess { row_index: 0, row }));
+        runtime.handle_invalid_token_outcome(&row, &delivered).await;
+
+        // 3. 计数被清零后，再失败 1 次仍保持激活，第 2 次连续失效后自动停用
+        runtime
+            .handle_invalid_token_outcome(&row, &invalid_token)
+            .await;
+        anyhow::ensure!(
+            storage
+                .inner()
+                .stored_subscription(stored.id)?
+                .is_some_and(|record| record.active)
+        );
+        runtime
+            .handle_invalid_token_outcome(&row, &invalid_token)
+            .await;
+        anyhow::ensure!(
+            storage
+                .inner()
+                .stored_subscription(stored.id)?
+                .is_some_and(|record| !record.active)
+        );
+
+        // 4. 用户重新订阅后代次递增，旧代次即使再达阈值也不得停用新代次
+        let renewed = storage
+            .inner()
+            .store_subscription(test_subscription("https://api.day.app", "invalidKey"))?;
+        anyhow::ensure!(renewed.active && renewed.generation > stored.generation);
+        runtime
+            .handle_invalid_token_outcome(&row, &invalid_token)
+            .await;
+        runtime
+            .handle_invalid_token_outcome(&row, &invalid_token)
+            .await;
+        anyhow::ensure!(
+            storage
+                .inner()
+                .stored_subscription(renewed.id)?
+                .is_some_and(|record| record.active && record.generation == renewed.generation)
+        );
+        Ok(())
     }
 }

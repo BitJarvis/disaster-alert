@@ -2992,7 +2992,7 @@
       });
     }
 
-    function setStatusSource(dot, stateEl, metaEl, source, { inactiveLabel = "" } = {}) {
+    function setStatusSource(dot, stateEl, metaEl, source, { disabledMeta = "已在服务端配置中停用", fallbackInactive = false } = {}) {
       if (!source || typeof source !== "object") {
         setStatusDot(dot);
         stateEl.textContent = "未知";
@@ -3003,10 +3003,12 @@
       const connected = source.connected === true;
       const messages = statusCount(source.messages);
       const reconnects = statusCount(source.reconnects);
-      if (inactiveLabel && !connected && messages === 0 && reconnects === 0) {
+      const isDisabled = source.disabled === true
+        || (fallbackInactive && !connected && messages === 0 && reconnects === 0);
+      if (isDisabled) {
         setStatusDot(dot);
-        stateEl.textContent = inactiveLabel;
-        metaEl.textContent = "默认停用，已由 Jian Project 替代";
+        stateEl.textContent = "已停用";
+        metaEl.textContent = disabledMeta;
         return {
           delivered: statusCount(source.notifications_succeeded),
           failed: statusCount(source.notifications_failed),
@@ -3068,18 +3070,22 @@
           return;
         }
 
-        const fanstudioActive = data.fanstudio?.connected === true
-          || statusCount(data.fanstudio?.messages) > 0
-          || statusCount(data.fanstudio?.reconnects) > 0;
-        const sources = fanstudioActive
-          ? [data.wolfx, data.jian, data.huania, data.fanstudio]
-          : [data.wolfx, data.jian, data.huania];
+        const fanstudioDisabled = data.fanstudio?.disabled === true
+          || (data.fanstudio?.connected !== true
+            && statusCount(data.fanstudio?.messages) === 0
+            && statusCount(data.fanstudio?.reconnects) === 0);
+        const sources = [data.wolfx, data.jian, data.huania, fanstudioDisabled ? null : data.fanstudio]
+          .filter((source) => source && source.disabled !== true);
         const connectedSources = sources
           .filter((source) => source?.connected === true).length;
-        const sourceLabel = connectedSources === sources.length
-          ? "数据源正常"
-          : connectedSources > 0 ? `数据源 ${connectedSources}/${sources.length}` : "数据源离线";
-        const state = connectedSources === sources.length ? "online" : connectedSources > 0 ? "partial" : "offline";
+        const sourceLabel = sources.length === 0
+          ? "数据源已停用"
+          : connectedSources === sources.length
+            ? "数据源正常"
+            : connectedSources > 0 ? `数据源 ${connectedSources}/${sources.length}` : "数据源离线";
+        const state = sources.length === 0
+          ? "unknown"
+          : connectedSources === sources.length ? "online" : connectedSources > 0 ? "partial" : "offline";
         const pending = data.durable && typeof data.durable === "object"
           ? Object.entries(data.durable)
             .filter(([key, value]) => key.endsWith("_pending") && Number.isFinite(value))
@@ -3091,13 +3097,19 @@
         );
         const wolfxNotifications = setStatusSource(statusWolfxDot, statusWolfxState, statusWolfxMeta, data.wolfx);
         const jianNotifications = setStatusSource(statusJianDot, statusJianState, statusJianMeta, data.jian);
-        const huaniaNotifications = setStatusSource(statusHuaniaDot, statusHuaniaState, statusHuaniaMeta, data.huania);
+        const huaniaNotifications = setStatusSource(
+          statusHuaniaDot,
+          statusHuaniaState,
+          statusHuaniaMeta,
+          data.huania,
+          { disabledMeta: "已通过 HUANIA_ENABLED=false 停用" },
+        );
         const fanstudioNotifications = setStatusSource(
           statusFanstudioDot,
           statusFanstudioState,
           statusFanstudioMeta,
           data.fanstudio,
-          { inactiveLabel: "已停用" },
+          { disabledMeta: "默认停用，已由 Jian Project 替代", fallbackInactive: true },
         );
         const durable = data.durable && typeof data.durable === "object" ? data.durable : {};
         const readyQueues = data.ready_queues && typeof data.ready_queues === "object" ? data.ready_queues : {};

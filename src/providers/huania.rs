@@ -18,7 +18,10 @@ const HUANIA_API_URL_BASE64: &str = concat!(
     "cmx5d2FybmluZ3M=",
 );
 const HUANIA_CURSOR_STREAM: &str = "earlywarning";
-const HUANIA_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// Huania 轮询建连超时（放宽至 5s，缓解海外跨境访问抖动）
+const HUANIA_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Huania 单次轮询总超时（放宽至 10s，缓解跨境读响应体超时）
+const HUANIA_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SNAPSHOT_EVENTS: usize = 128;
 const MAX_TRACKED_EVENTS: usize = MAX_SNAPSHOT_EVENTS;
@@ -27,6 +30,10 @@ const START_AT_LOOKBACK_MILLIS: i64 = 60_000;
 
 #[derive(Clone)]
 pub(crate) struct HuaniaSource {
+    /// 是否启用 Huania 直连轮询通道（海外部署跨境超时时可通过 `HUANIA_ENABLED=false` 停用）
+    enabled: bool,
+    /// 正常轮询间隔（可通过 `HUANIA_POLL_SECONDS` 调节，默认 1 秒）
+    poll_interval: Duration,
     event_runtime: EventRuntime,
     client: reqwest::Client,
     endpoint: Url,
@@ -41,15 +48,18 @@ impl HuaniaSource {
         event_runtime: EventRuntime,
         runtime_status: RuntimeStatus,
     ) -> Result<Self> {
+        runtime_status.huania().set_disabled(!config.huania_enabled);
         let client = reqwest::Client::builder()
             .user_agent("disaster-alert/1.0 (https://github.com/noctiro/disaster-alert)")
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(5))
+            .connect_timeout(HUANIA_CONNECT_TIMEOUT)
+            .timeout(HUANIA_REQUEST_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .pool_max_idle_per_host(2)
             .build()
             .context("failed to build Huania HTTP client")?;
         Ok(Self {
+            enabled: config.huania_enabled,
+            poll_interval: Duration::from_secs(config.huania_poll_seconds),
             event_runtime,
             client,
             endpoint: huania_api_url()?,
@@ -60,6 +70,15 @@ impl HuaniaSource {
     }
 
     pub(crate) async fn run(&self, mut shutdown: watch::Receiver<bool>) -> Result<()> {
+        if !self.enabled {
+            tracing::info!(event = "huania.disabled", "huania.disabled");
+            while !*shutdown.borrow() {
+                if shutdown.changed().await.is_err() {
+                    break;
+                }
+            }
+            return Ok(());
+        }
         let mut known = self.load_cursor().await?;
         let mut delay = self.reconnect_min;
         loop {
@@ -97,7 +116,7 @@ impl HuaniaSource {
                         known = Some(poll.cursor);
                     }
                     delay = self.reconnect_min;
-                    if wait_or_shutdown(HUANIA_POLL_INTERVAL, &mut shutdown).await {
+                    if wait_or_shutdown(self.poll_interval, &mut shutdown).await {
                         break;
                     }
                 }

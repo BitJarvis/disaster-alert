@@ -154,6 +154,7 @@ impl JianSource {
         let typhoon_poll_interval = (config.jian_typhoon_poll_seconds > 0)
             .then(|| Duration::from_secs(config.jian_typhoon_poll_seconds));
 
+        runtime_status.jian().set_disabled(!config.jian_enabled);
         Ok(Self {
             enabled: config.jian_enabled,
             event_runtime,
@@ -1274,6 +1275,8 @@ mod tests {
             bark_group: "灾害预警".to_string(),
             bark_call: false,
             bark_icon_url: None,
+            bark_timeout_seconds: 8,
+            bark_auto_prune_invalid_after: 0,
             alert_detail_base_url: "https://alerts.example.test".to_string(),
             alert_signing_key: SecretString::new("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
             incident_retention_days: 180,
@@ -1281,6 +1284,8 @@ mod tests {
             operation_retention_days: 7,
             notification_context_retention_days: 365,
             fanstudio_enabled: false,
+            huania_enabled: true,
+            huania_poll_seconds: 1,
             jian_enabled: true,
             jian_primary_websocket_url: format!("ws://127.0.0.1:{dead_primary_port}/all"),
             jian_backup_websocket_url: Some(format!("ws://{ws_addr}/all")),
@@ -1403,6 +1408,8 @@ mod tests {
             bark_group: "灾害预警".to_string(),
             bark_call: false,
             bark_icon_url: None,
+            bark_timeout_seconds: 8,
+            bark_auto_prune_invalid_after: 0,
             alert_detail_base_url: "https://alerts.example.test".to_string(),
             alert_signing_key: SecretString::new("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
             incident_retention_days: 180,
@@ -1410,6 +1417,8 @@ mod tests {
             operation_retention_days: 7,
             notification_context_retention_days: 365,
             fanstudio_enabled: false,
+            huania_enabled: true,
+            huania_poll_seconds: 1,
             jian_enabled: true,
             jian_primary_websocket_url: format!("ws://127.0.0.1:{dead_primary_port}/all"),
             jian_backup_websocket_url: Some(format!("ws://{http_addr}/all")),

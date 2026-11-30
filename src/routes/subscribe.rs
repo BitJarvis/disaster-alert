@@ -808,16 +808,19 @@ mod tests {
 
     #[test]
     fn status_response_flattens_subscription_count_and_runtime_metrics() -> anyhow::Result<()> {
+        let runtime = RuntimeStatus::default();
+        runtime.huania().set_disabled(true);
         let response = StatusResponse {
             total_subscriptions: 12,
-            runtime: RuntimeStatus::default().snapshot(DurableBacklogSnapshot::default()),
+            runtime: runtime.snapshot(DurableBacklogSnapshot::default()),
         };
         let value = serde_json::to_value(response)?;
 
         anyhow::ensure!(value["total_subscriptions"] == 12);
         anyhow::ensure!(value.get("wolfx").is_some());
+        anyhow::ensure!(value["wolfx"].get("disabled").is_none());
         anyhow::ensure!(value.get("fanstudio").is_some());
-        anyhow::ensure!(value.get("huania").is_some());
+        anyhow::ensure!(value["huania"]["disabled"] == true);
         anyhow::ensure!(value.get("jian").is_some());
         anyhow::ensure!(value.get("durable").is_some());
         anyhow::ensure!(value.get("ready_queues").is_some());

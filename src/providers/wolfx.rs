@@ -156,11 +156,21 @@ impl WolfxSource {
                     if source_registry::find_provider(ProviderChannel::Wolfx, provider_key)
                         .is_none()
                     {
-                        tracing::warn!(
-                            event = "wolfx.unsupported_source",
-                            provider_key,
-                            "wolfx.unsupported_source"
-                        );
+                        // Wolfx 会定期推送 jma_tsunami 等非地震预警状态包（JMA 海啸已由 Jian Project 覆盖），
+                        // 对已知未接入类型降级为 DEBUG 避免每分钟刷屏 WARN
+                        if matches!(provider_key, "jma_tsunami") {
+                            tracing::debug!(
+                                event = "wolfx.ignored_source",
+                                provider_key,
+                                "wolfx.ignored_source"
+                            );
+                        } else {
+                            tracing::warn!(
+                                event = "wolfx.unsupported_source",
+                                provider_key,
+                                "wolfx.unsupported_source"
+                            );
+                        }
                         continue;
                     }
                     match wolfx_protocol::parse(&text) {

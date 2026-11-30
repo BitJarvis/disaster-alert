@@ -58,7 +58,11 @@ async fn run() -> Result<()> {
         server_host = %config.server_host,
         server_port = config.server_port,
         db_path = %config.db_path,
+        bark_timeout_seconds = config.bark_timeout_seconds,
+        bark_auto_prune_invalid_after = config.bark_auto_prune_invalid_after,
         fanstudio_enabled = config.fanstudio_enabled,
+        huania_enabled = config.huania_enabled,
+        huania_poll_seconds = config.huania_poll_seconds,
         jian_enabled = config.jian_enabled,
         jian_server_preference = config.jian_server_preference.as_str(),
         max_concurrent_notifications = config.max_concurrent_notifications,
@@ -105,7 +109,8 @@ async fn run() -> Result<()> {
         config.bark_group.clone(),
         config.bark_call,
     )
-    .with_icon_url(config.bark_icon_url.clone());
+    .with_icon_url(config.bark_icon_url.clone())
+    .with_request_timeout(Duration::from_secs(config.bark_timeout_seconds));
     let bark_notifier = BarkNotifier::new(
         config.bark_url_allowlist.clone(),
         config.http_pool_size,
@@ -114,6 +119,11 @@ async fn run() -> Result<()> {
     )?;
 
     let runtime_status = RuntimeStatus::default();
+    runtime_status
+        .fanstudio()
+        .set_disabled(!config.fanstudio_enabled);
+    runtime_status.huania().set_disabled(!config.huania_enabled);
+    runtime_status.jian().set_disabled(!config.jian_enabled);
     let reverse_geocoder = ReverseGeocoder::new(&config)?;
     let notification_links = NotificationLinkService::new(&config, &storage)?;
     let prune_links = notification_links.clone();

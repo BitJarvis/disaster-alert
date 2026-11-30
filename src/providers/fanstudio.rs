@@ -35,6 +35,9 @@ impl FanStudioSource {
         event_runtime: EventRuntime,
         runtime_status: RuntimeStatus,
     ) -> Self {
+        runtime_status
+            .fanstudio()
+            .set_disabled(!config.fanstudio_enabled);
         Self {
             enabled: config.fanstudio_enabled,
             event_runtime,

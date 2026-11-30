@@ -139,6 +139,8 @@ cargo build --release --features migration --bin disaster-alert-migrate
 | `BARK_GROUP` | `灾害预警` | Bark 通知分组名 |
 | `BARK_CALL` | `true` | 是否为非静默灾害通知启用 Bark 通话级提醒 |
 | `BARK_ICON_URL` | 空 | 可选的 Bark 通知自定义图标 HTTP/HTTPS 地址（可指向本服务的 `/img/icon.png`） |
+| `BARK_TIMEOUT_SECONDS` | `8` | 常规 Bark 推送单次 HTTP 超时秒数，范围 `1..=60`（地震秒级倒计时仍保持短超时） |
+| `BARK_AUTO_PRUNE_INVALID_AFTER` | `0` | 同一订阅连续收到 Bark 明确 `device token invalid` / `failed to get device token` 400 错误达到该次数后自动注销订阅（`0` 表示关闭，范围 `0..=100`，建议开启时设为 `3`） |
 | `ALERT_DETAIL_BASE_URL` | 必填 | Bark 客户端能够访问的通知详情页根地址，部署时使用 HTTPS |
 | `ALERT_SIGNING_KEY` | 必填 | 32 字节、无填充的 URL-safe Base64 私钥 |
 
@@ -164,6 +166,8 @@ BARK_URL_ALLOWLIST=https://api.day.app,http://192.168.1.10:8080,https://example.
 | `JIAN_LOGIN_KEY` | 空 | 一次性登录密钥（`lk_...`），首次启动自动兑换并落盘 |
 | `JIAN_TOKEN_STORE_PATH` | `<DB_PATH 同级>/jian-project-token.json` | 长期刷新令牌持久化路径 |
 | `JIAN_TYPHOON_POLL_SECONDS` | `120` | 活跃台风 HTTP 轮询间隔秒数（`0` 表示关闭，非 `0` 须 `>= 10`） |
+| `HUANIA_ENABLED` | `true` | 是否启用 Huania 直连 ICL 轮询通道；海外部署访问国内节点超时时可设为 `false`（Wolfx/Jian 均已覆盖 ICL） |
+| `HUANIA_POLL_SECONDS` | `1` | Huania 轮询间隔秒数，范围 `1..=60` |
 | `FANSTUDIO_ENABLED` | `false` | 历史 FAN Studio 通道开关；关闭时旧订阅中的 `fanstudio.*` 来源会自动兼容匹配对应 `jian.*` 事件 |
 
 ### 灾害数据

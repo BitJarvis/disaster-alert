@@ -22,6 +22,8 @@ pub(crate) struct RuntimeStatus {
 #[derive(Default)]
 pub(crate) struct ChannelMetrics {
     connected: AtomicBool,
+    /// 通道是否已在配置中显式停用（停用时不计入前端离线告警）
+    disabled: AtomicBool,
     /// 当前活跃主备节点槽位（0=未指定，1=primary，2=backup）
     active_server: AtomicU8,
     last_message_epoch_ms: AtomicU64,
@@ -66,6 +68,9 @@ pub(crate) struct ReadyQueueSnapshot {
 #[derive(Serialize)]
 pub(crate) struct ChannelSnapshot {
     pub(crate) connected: bool,
+    /// 通道已在配置中显式停用时输出 `true`，启用时省略以保持历史接口兼容
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) disabled: Option<bool>,
     /// 当前活跃主备节点名称（如 `primary` / `backup`），仅多节点渠道返回
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) active_server: Option<&'static str>,
@@ -165,6 +170,11 @@ impl ChannelMetrics {
         self.connected.store(connected, Ordering::Relaxed);
     }
 
+    /// 标记通道是否在配置中被显式停用
+    pub(crate) fn set_disabled(&self, disabled: bool) {
+        self.disabled.store(disabled, Ordering::Relaxed);
+    }
+
     /// 记录多节点渠道当前使用的服务器槽位（`primary` / `backup`）
     pub(crate) fn set_active_server(&self, server: Option<&str>) {
         let code = match server {
@@ -206,6 +216,7 @@ impl ChannelMetrics {
         };
         ChannelSnapshot {
             connected: self.connected.load(Ordering::Relaxed),
+            disabled: self.disabled.load(Ordering::Relaxed).then_some(true),
             active_server,
             last_message_epoch_ms: (last_message != 0).then_some(last_message),
             reconnects: self.reconnects.load(Ordering::Relaxed),

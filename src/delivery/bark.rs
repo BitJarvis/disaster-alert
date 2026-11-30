@@ -18,16 +18,29 @@ const MAX_TITLE_CHARS: usize = 180;
 const MAX_SUBTITLE_CHARS: usize = 180;
 const MAX_BODY_CHARS: usize = 4_000;
 const MAX_BARK_PAYLOAD_BYTES: usize = 3_800;
+/// Bark 单次常规推送的默认 HTTP 超时（涵盖自建节点同步转发至 Apple APNs 的往返耗时）
+const DEFAULT_BARK_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+/// 地震预警每秒倒计时更新的单次推送超时上限，避免单次卡顿堆积后续秒级刷新
+const COUNTDOWN_REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
+/// Bark HTTP 建连超时上限
+const MAX_BARK_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 pub(crate) enum BarkDeliveryError {
     Transient(anyhow::Error),
     Permanent(anyhow::Error),
+    /// Bark 服务端明确返回设备 Token 无效或未注册（HTTP 400 / 业务码 400），可供自动清理僵尸订阅使用
+    InvalidDeviceToken(anyhow::Error),
 }
 
 impl BarkDeliveryError {
     pub(crate) const fn is_permanent(&self) -> bool {
-        matches!(self, Self::Permanent(_))
+        matches!(self, Self::Permanent(_) | Self::InvalidDeviceToken(_))
+    }
+
+    /// 判断是否为 Bark 明确指出的设备 Token 失效错误
+    pub(crate) const fn is_invalid_device_token(&self) -> bool {
+        matches!(self, Self::InvalidDeviceToken(_))
     }
 
     pub(crate) fn transient(error: impl Into<anyhow::Error>) -> Self {
@@ -37,12 +50,19 @@ impl BarkDeliveryError {
     pub(crate) fn permanent(error: impl Into<anyhow::Error>) -> Self {
         Self::Permanent(error.into())
     }
+
+    /// 构造明确的设备 Token 失效错误
+    pub(crate) fn invalid_device_token(error: impl Into<anyhow::Error>) -> Self {
+        Self::InvalidDeviceToken(error.into())
+    }
 }
 
 impl std::fmt::Display for BarkDeliveryError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Transient(error) | Self::Permanent(error) => error.fmt(formatter),
+            Self::Transient(error) | Self::Permanent(error) | Self::InvalidDeviceToken(error) => {
+                error.fmt(formatter)
+            }
         }
     }
 }
@@ -50,7 +70,9 @@ impl std::fmt::Display for BarkDeliveryError {
 impl std::error::Error for BarkDeliveryError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Transient(error) | Self::Permanent(error) => error.source(),
+            Self::Transient(error) | Self::Permanent(error) | Self::InvalidDeviceToken(error) => {
+                error.source()
+            }
         }
     }
 }
@@ -63,6 +85,8 @@ pub(crate) struct BarkPushConfig {
     call: bool,
     /// 可选 Bark 通知图标 HTTPS 地址（用于推送载荷的 `icon` 字段）
     icon_url: Option<String>,
+    /// 单次 Bark 常规推送 HTTP 超时时间（范围 `1..=60` 秒）
+    request_timeout: Duration,
 }
 
 #[derive(Debug, Clone)]
@@ -145,10 +169,12 @@ impl BarkNotifier {
             !allowed_urls.is_empty(),
             "Bark URL allowlist cannot be empty"
         );
+        let request_timeout = push_config.request_timeout;
+        let connect_timeout = request_timeout.min(MAX_BARK_CONNECT_TIMEOUT);
         let client = reqwest::Client::builder()
             .user_agent("DisasterAlert/1.0")
-            .timeout(Duration::from_secs(3))
-            .connect_timeout(Duration::from_secs(3))
+            .timeout(request_timeout)
+            .connect_timeout(connect_timeout)
             .pool_max_idle_per_host(pool_size)
             .pool_idle_timeout(Duration::from_secs(90))
             .tcp_keepalive(Duration::from_secs(60))
@@ -162,6 +188,7 @@ impl BarkNotifier {
             event = "bark.initialized",
             allowed_url_count = allowed_urls.len(),
             pool_size,
+            request_timeout_secs = request_timeout.as_secs(),
             "bark.initialized"
         );
         Ok(Self {
@@ -364,16 +391,21 @@ impl BarkNotifier {
         let title = truncate_chars(&content.title, MAX_TITLE_CHARS);
         let subtitle = truncate_chars(&content.subtitle, MAX_SUBTITLE_CHARS);
         let body = truncate_chars(&content.body, MAX_BODY_CHARS);
-        self.send_notification(BarkMessage {
-            bark_url: &recipient.bark_url,
-            device_key: &recipient.device_key,
-            level: "passive",
-            title: &title,
-            subtitle: &subtitle,
-            body: &body,
-            detail_url: Some(detail_url),
-            use_alert_sound: false,
-        })
+        let countdown_timeout = COUNTDOWN_REQUEST_TIMEOUT.min(self.push_config.request_timeout);
+        self.send_notification_with_options(
+            BarkMessage {
+                bark_url: &recipient.bark_url,
+                device_key: &recipient.device_key,
+                level: "passive",
+                title: &title,
+                subtitle: &subtitle,
+                body: &body,
+                detail_url: Some(detail_url),
+                use_alert_sound: false,
+            },
+            None,
+            Some(countdown_timeout),
+        )
         .await
     }
 
@@ -429,13 +461,24 @@ impl BarkNotifier {
         &self,
         message: BarkMessage<'_>,
     ) -> std::result::Result<(), BarkDeliveryError> {
-        self.send_notification_with_permit(message, None).await
+        self.send_notification_with_options(message, None, None)
+            .await
     }
 
     async fn send_notification_with_permit(
         &self,
         message: BarkMessage<'_>,
         permit: Option<BarkPermit>,
+    ) -> std::result::Result<(), BarkDeliveryError> {
+        self.send_notification_with_options(message, permit, None)
+            .await
+    }
+
+    async fn send_notification_with_options(
+        &self,
+        message: BarkMessage<'_>,
+        permit: Option<BarkPermit>,
+        timeout_override: Option<Duration>,
     ) -> std::result::Result<(), BarkDeliveryError> {
         let level = normalize_bark_level(message.level);
         let payload = fitted_bark_payload(&message, &self.push_config, level)
@@ -461,7 +504,11 @@ impl BarkNotifier {
             Some(permit) => permit,
             None => self.acquire_permit().await?,
         };
-        let response = match self.client.post(&url).json(&payload).send().await {
+        let mut request = self.client.post(&url).json(&payload);
+        if let Some(timeout) = timeout_override {
+            request = request.timeout(timeout);
+        }
+        let response = match request.send().await {
             Ok(response) => response,
             Err(error) => {
                 tracing::error!(
@@ -688,6 +735,7 @@ impl BarkPushConfig {
             group,
             call,
             icon_url: None,
+            request_timeout: DEFAULT_BARK_REQUEST_TIMEOUT,
         }
     }
 
@@ -698,8 +746,20 @@ impl BarkPushConfig {
         self
     }
 
+    /// 配置常规 Bark 推送的单次 HTTP 请求超时时间
+    #[must_use]
+    pub(crate) fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
+    }
+
     fn validate(&self) -> Result<()> {
         anyhow::ensure!(self.volume <= 10, "BARK_VOLUME must be in 0..=10");
+        anyhow::ensure!(
+            self.request_timeout >= Duration::from_secs(1)
+                && self.request_timeout <= Duration::from_secs(60),
+            "BARK_TIMEOUT_SECONDS must be in 1..=60"
+        );
         if let Some(icon_url) = &self.icon_url {
             let parsed = Url::parse(icon_url).context("invalid BARK_ICON_URL")?;
             anyhow::ensure!(
@@ -720,6 +780,10 @@ fn classify_bark_response(
         let error = anyhow::anyhow!("Bark push failed: HTTP {}{detail}", status.as_u16());
         return if bark_failure_is_transient(status) {
             Err(BarkDeliveryError::transient(error))
+        } else if status == reqwest::StatusCode::BAD_REQUEST
+            && is_invalid_device_token_message(&detail)
+        {
+            Err(BarkDeliveryError::invalid_device_token(error))
         } else {
             Err(BarkDeliveryError::permanent(error))
         };
@@ -755,6 +819,11 @@ fn classify_bark_response(
         Some(code) if (500..=599).contains(&code) => Err(BarkDeliveryError::transient(
             anyhow::anyhow!("Bark push failed: application code {code}{detail}"),
         )),
+        Some(400) if is_invalid_device_token_message(&detail) => {
+            Err(BarkDeliveryError::invalid_device_token(anyhow::anyhow!(
+                "Bark push failed: application code 400{detail}"
+            )))
+        }
         Some(code) if (400..=499).contains(&code) => Err(BarkDeliveryError::permanent(
             anyhow::anyhow!("Bark push failed: application code {code}{detail}"),
         )),
@@ -769,6 +838,16 @@ fn classify_bark_response(
             "Bark push response omitted both code and success"
         ))),
     }
+}
+
+/// 严格判断 Bark 错误消息是否明确表示目标设备的推送 Token 已失效或未注册，
+/// 避免把普通参数错误、鉴权异常或限流误判为设备失效
+fn is_invalid_device_token_message(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("device token invalid")
+        || lower.contains("failed to get device token")
+        || lower.contains("baddevicetoken")
+        || lower.contains("unregistered")
 }
 
 fn bark_response_detail(body: &str) -> String {
@@ -845,14 +924,16 @@ mod tests {
 
     use super::{
         AlertRecipient, AlertTiming, BarkMessage, BarkNotifier, BarkPushConfig,
-        MAX_BARK_PAYLOAD_BYTES, bark_failure_is_transient, bark_payload, classify_bark_response,
-        current_epoch_ms, fitted_bark_payload, normalize_bark_level,
-        subscription_confirmation_summary, truncate_chars, truncate_utf8_bytes_with_ellipsis,
+        DEFAULT_BARK_REQUEST_TIMEOUT, MAX_BARK_PAYLOAD_BYTES, bark_failure_is_transient,
+        bark_payload, classify_bark_response, current_epoch_ms, fitted_bark_payload,
+        normalize_bark_level, subscription_confirmation_summary, truncate_chars,
+        truncate_utf8_bytes_with_ellipsis,
     };
     use crate::models::{
         AlertRule, DisasterCategory, DisasterEvent, GeoPoint, MonitoringTarget,
         NotificationDestination, ProviderChannel, Subscription,
     };
+    use std::time::Duration;
 
     #[test]
     fn truncation_preserves_utf8_boundaries() {
@@ -947,6 +1028,7 @@ mod tests {
             group: "灾害预警".to_string(),
             call: true,
             icon_url: None,
+            request_timeout: DEFAULT_BARK_REQUEST_TIMEOUT,
         };
         let level = normalize_bark_level(message.level);
 
@@ -976,6 +1058,7 @@ mod tests {
             group: "灾害预警".to_string(),
             call: true,
             icon_url: Some("https://alerts.example.com/img/icon.png".to_string()),
+            request_timeout: DEFAULT_BARK_REQUEST_TIMEOUT,
         };
 
         let payload = bark_payload(&message, &config, normalize_bark_level(message.level));
@@ -1127,6 +1210,7 @@ mod tests {
             group: "灾害预警".repeat(20),
             call: true,
             icon_url: None,
+            request_timeout: DEFAULT_BARK_REQUEST_TIMEOUT,
         };
 
         let payload = fitted_bark_payload(&message, &config, "critical")?;
@@ -1163,6 +1247,69 @@ mod tests {
         let invalid = BarkPushConfig::new(None, 10, "灾害预警".to_string(), true)
             .with_icon_url(Some("ftp://example.com/icon.png".to_string()));
         anyhow::ensure!(invalid.validate().is_err());
+
+        let valid_timeout = BarkPushConfig::new(None, 10, "灾害预警".to_string(), true)
+            .with_request_timeout(Duration::from_secs(12));
+        valid_timeout.validate()?;
+        let zero_timeout = BarkPushConfig::new(None, 10, "灾害预警".to_string(), true)
+            .with_request_timeout(Duration::from_secs(0));
+        anyhow::ensure!(zero_timeout.validate().is_err());
+        let excessive_timeout = BarkPushConfig::new(None, 10, "灾害预警".to_string(), true)
+            .with_request_timeout(Duration::from_secs(61));
+        anyhow::ensure!(excessive_timeout.validate().is_err());
         Ok(())
+    }
+
+    #[test]
+    fn classifies_explicit_invalid_device_token_errors_strictly() {
+        let invalid_token = classify_bark_response(
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"code":400,"message":"failed to get device token: device token invalid"}"#,
+        );
+        assert!(
+            invalid_token
+                .as_ref()
+                .is_err_and(|error| { error.is_permanent() && error.is_invalid_device_token() })
+        );
+
+        let missing_token = classify_bark_response(
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"code":400,"message":"failed to get device token: failed to get [abc] device token from database"}"#,
+        );
+        assert!(
+            missing_token
+                .as_ref()
+                .is_err_and(|error| error.is_invalid_device_token())
+        );
+
+        let app_400_apns = classify_bark_response(
+            reqwest::StatusCode::OK,
+            r#"{"code":400,"message":"BadDeviceToken"}"#,
+        );
+        assert!(
+            app_400_apns
+                .as_ref()
+                .is_err_and(|error| error.is_invalid_device_token())
+        );
+
+        let generic_400 = classify_bark_response(
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"code":400,"message":"invalid request body"}"#,
+        );
+        assert!(
+            generic_400
+                .as_ref()
+                .is_err_and(|error| { error.is_permanent() && !error.is_invalid_device_token() })
+        );
+
+        let not_found = classify_bark_response(
+            reqwest::StatusCode::NOT_FOUND,
+            r#"{"code":404,"message":"device token invalid"}"#,
+        );
+        assert!(
+            not_found
+                .as_ref()
+                .is_err_and(|error| { error.is_permanent() && !error.is_invalid_device_token() })
+        );
     }
 }
