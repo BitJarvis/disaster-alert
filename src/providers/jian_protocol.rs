@@ -129,10 +129,7 @@ pub fn parse_jian_typhoons(data: &serde_json::Value) -> anyhow::Result<Vec<Disas
             let move_direction = json_string(item, &["moveDirection"]);
             let move_speed = value::f64(item, &["moveSpeed"]);
             let intensity_label = json_string(item, &["type"]).unwrap_or_default();
-            let latitude =
-                value::f64(item, &["latitude"]).filter(|lat| (-90.0..=90.0).contains(lat));
-            let longitude =
-                value::f64(item, &["longitude"]).filter(|lon| (-180.0..=180.0).contains(lon));
+            let (latitude, longitude) = valid_coordinate_pair(item);
             let radius_km = parse_wind_radius(item.get("radius7"));
             let update_time = format_jian_time(item, &["updateTime"]).unwrap_or_default();
 
@@ -226,10 +223,7 @@ fn parse_earthquake(
     data: &serde_json::Value,
     category: DisasterCategory,
 ) -> Option<DisasterEvent> {
-    let latitude =
-        value::f64(data, &["latitude"]).filter(|latitude| (-90.0..=90.0).contains(latitude));
-    let longitude =
-        value::f64(data, &["longitude"]).filter(|longitude| (-180.0..=180.0).contains(longitude));
+    let (latitude, longitude) = valid_coordinate_pair(data);
     let magnitude = data.get("magnitude").and_then(value::as_f64);
     let place = preferred_place_name(data);
     let occurred_at = format_jian_time(
@@ -318,10 +312,7 @@ fn parse_weather(data: &serde_json::Value) -> Option<DisasterEvent> {
         &["originTime", "relieveTime", "headline", "description"],
     )
     .unwrap_or_else(|| occurred_at.clone());
-    let latitude =
-        value::f64(data, &["latitude"]).filter(|latitude| (-90.0..=90.0).contains(latitude));
-    let longitude =
-        value::f64(data, &["longitude"]).filter(|longitude| (-180.0..=180.0).contains(longitude));
+    let (latitude, longitude) = valid_coordinate_pair(data);
 
     Some(DisasterEvent {
         category: DisasterCategory::WeatherWarning,
@@ -403,10 +394,7 @@ fn parse_tsunami(source: &str, data: &serde_json::Value) -> Option<DisasterEvent
         occurred_at.clone()
     };
 
-    let latitude =
-        value::f64(data, &["latitude"]).filter(|latitude| (-90.0..=90.0).contains(latitude));
-    let longitude =
-        value::f64(data, &["longitude"]).filter(|longitude| (-180.0..=180.0).contains(longitude));
+    let (latitude, longitude) = valid_coordinate_pair(data);
 
     Some(DisasterEvent {
         category: DisasterCategory::Tsunami,
@@ -807,6 +795,18 @@ fn fallback_earthquake_id(
     ))
 }
 
+/// 提取并成对校验经纬度；当任一分量缺失、非有限或越界时同时置空，满足管线成对坐标不变量
+fn valid_coordinate_pair(data: &serde_json::Value) -> (Option<f64>, Option<f64>) {
+    let latitude =
+        value::f64(data, &["latitude"]).filter(|latitude| (-90.0..=90.0).contains(latitude));
+    let longitude =
+        value::f64(data, &["longitude"]).filter(|longitude| (-180.0..=180.0).contains(longitude));
+    match (latitude, longitude) {
+        (Some(lat), Some(lon)) => (Some(lat), Some(lon)),
+        _ => (None, None),
+    }
+}
+
 fn severity_from_magnitude(magnitude: f64) -> u8 {
     if magnitude >= 7.0 {
         4
@@ -822,7 +822,7 @@ fn severity_from_magnitude(magnitude: f64) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::parse_event_epoch;
+    use crate::models::parse_event_epoch;
 
     #[test]
     fn converts_unix_millis_to_utc8_and_roundtrips_with_event_aggregator() -> anyhow::Result<()> {

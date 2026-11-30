@@ -1,314 +1,239 @@
 # 灾害预警 Bark 订阅系统
 
-基于 Rust 长驻后端的多渠道灾害实时推送服务。后端同时监听 Wolfx 地震预警和 Jian Project `/all` WebSocket（含主备切换、访问令牌自动刷新及台风 HTTP 轮询），将不同来源统一分类、跨渠道去重，再按订阅者地点和灾种规则通过 Bark 推送。
+通过 Bark 接收地震、气象、海啸和台风信息。服务提供网页订阅界面，也可以直接调用 HTTP API。
 
-示例：<http://alert.noctiro.moe>
+示例：<https://alert.noctiro.moe>
 
-## 数据流
+## 功能
 
-1. Wolfx 和 Jian Project 分别通过 WebSocket 长连接向后端推送数据（Jian Project 同时按周期轮询 `/get/typhoon.json` 活跃台风接口，并支持主备自动切换）
-2. Jian Project `/all` 消息按来源自动分类为地震预警、地震信息、气象预警、海啸；活跃台风按中心距离匹配推送
-3. 两个渠道的地震报告进入共享聚合器，避免同一事件重复通知
-4. 订阅快照在内存中完成地点、灾种、来源和阈值匹配，再通过 Bark 连接池并发推送
+- 接收 Wolfx、Jian Project（主备自动切换 + 访问令牌自动刷新 + 台风 HTTP 轮询）和 Huania 提供的灾害信息，并保留历史 FAN Studio 兼容通道
+- 支持地震预警、地震速报、气象预警、海啸预警和台风信息
+- 每个 Bark 订阅可以配置最多 3 个监测地点，网页支持地址正向搜索、反向地理编码与 Bark 完整链接一键解析
+- 可按灾种、信息来源、预计烈度、震级、地震速报接收范围（全部 / 仅中国境内 / 仅监测点附近 / 中国境内或监测点附近）、严重度和距离设置通知条件
+- 支持网页内按灾种与地震预警烈度区间逐条发送模拟测试通知，并内置分步订阅教程弹窗
+- 地震通知显示监测点预计烈度、距离以及 P 波和 S 波到达时间；气象预警展示完整行政区划与距监测点估算距离
+- 地震预警会按监测点的实际 S 波剩余时间每秒更新，直到震波到达
+- 不同灾种使用独立的 Bark 标题和正文排版，不显示内部渠道、事件 ID 等开发字段
+- 通知可打开详情页查看灾害信息和本次命中的订阅条件
+- 服务重启后会继续处理尚未完成的订阅确认和通知
 
-## 后端架构
-
-```mermaid
-flowchart LR
-    Wolfx[Wolfx Provider] -->|DisasterEvent| Dispatcher[DisasterDispatcher]
-    Jian[Jian Project Provider<br/>主备切换 + 令牌自动刷新 + 台风轮询] -->|DisasterEvent| Dispatcher
-
-    Dispatcher <--> Aggregator[EventAggregator]
-    Dispatcher -->|候选订阅查询| Store[SubscriptionStore<br/>内存快照与空间索引]
-    Store -->|匹配的订阅| Dispatcher
-    Dispatcher -->|并发投递| Notifier[BarkNotifier]
-    Notifier --> Bark[Bark Server]
-```
-
-- `providers/` 是供应商边界。每个适配器只负责 WebSocket/HTTP 生命周期、鉴权刷新、供应商协议解析和 `DisasterEvent` 标准化，不访问数据库或 Bark
-- `models/` 只包含共享灾害事件和当前订阅格式，不包含 Wolfx、Jian Project 或历史 FAN Studio 协议结构
-- `source_registry.rs` 是来源 ID、渠道、灾种和前端来源选项的唯一注册表
-- `lifecycle.rs` 统一管理进程信号、HTTP/provider/dispatcher 的关停顺序、任务回收和 sled 刷新
-- `DisasterDispatcher` 统一执行有界队列、跨渠道聚合、候选订阅索引查询、精确匹配、并发通知和有限重试
-- 队列满时对来源施加背压，并按事件版本合并更新，不丢弃已有预警；`/api/status` 可观察连接和背压计数
-- `EventAggregator` 只处理跨渠道事件关联与投递版本，不包含供应商协议判断
-
-## 技术栈
-
-- **服务端**：Rust、Axum、sled、tokio-tungstenite、reqwest（rustls）
-- **Web 界面**：单文件 `web/index.html`，原生 JS、Leaflet + CartoCDN 地图
-- **发布形式**：Web 界面编译进 Rust 二进制，整个应用只需运行一个进程
-
-## 项目结构
-
-```text
-src/                   Rust 应用源代码
-src/lifecycle.rs       进程生命周期和优雅关停协调器
-web/index.html         Web 界面源文件
-build.rs               构建时压缩 Web 界面并写入 OUT_DIR
-Cargo.toml             Rust crate 和构建配置
-.env.example           环境变量示例
-```
+地震波到达时间由起震时间、距离、深度和配置的波速估算。震级不改变传播时间，但会影响监测点的预计烈度；预计烈度未命中订阅规则时不会发送通知。
 
 ## 部署
 
-灾害监听、订阅 API、Bark 推送和 Web 界面由同一个 Rust 进程提供：
+### Docker Compose（推荐）
+
+克隆仓库并准备配置：
+
+```bash
+git clone https://github.com/noctiro/disaster-alert.git
+cd disaster-alert
+cp .env.example .env
+```
+
+生成签名私钥：
+
+```bash
+openssl rand 32 | base64 | tr '+/' '-_' | tr -d '=\n'
+```
+
+编辑 `.env`，填写通知详情页访问地址和上一步生成的私钥：
+
+```dotenv
+ALERT_DETAIL_BASE_URL=https://alerts.example.com
+ALERT_SIGNING_KEY=生成的私钥
+```
+
+阅读[使用与部署责任](#使用与部署责任)后，如确认接受实例运营责任，再设置：
+
+```dotenv
+INSTANCE_TERMS_ACCEPTED=true
+```
+
+启动服务：
+
+```bash
+docker compose up -d --build
+```
+
+检查状态和日志：
+
+```bash
+docker compose ps
+docker compose logs -f disaster-alert
+```
+
+可选应用配置见[配置](#配置)。
+
+### 手动部署
+
+不使用 Docker 时，需要 Rust `1.97` 或更高版本。先准备配置：
 
 ```bash
 cp .env.example .env
+```
+
+在 `.env` 中填写 `ALERT_DETAIL_BASE_URL`、`ALERT_SIGNING_KEY` 和其他需要的配置，然后构建并启动：
+
+```bash
 cargo build --release
 ./target/release/disaster-alert
 ```
 
-默认监听 `0.0.0.0:30010`，浏览器访问 `http://your-server:30010` 即可使用。生产环境建议将 `SERVER_HOST` 设为 `127.0.0.1`，再由运行环境已有的反向代理提供 HTTPS；进程守护、域名和证书配置也由实际运行环境管理。
+生产环境建议监听 `127.0.0.1`，再通过反向代理提供 HTTPS。
 
-sled 是本地嵌入式数据库：部署时必须持久化 `DB_PATH` 所在目录，且同一数据库目录只能由一个服务实例打开。当前版本不支持多个容器共享该数据库或水平扩容；`/health` 是唯一健康探针，只表示 HTTP 服务可响应。
+## 维护与迁移
+
+### 更新 Docker Compose 部署
+
+```bash
+git pull --ff-only
+docker compose up -d --build
+```
+
+数据库保存在 Docker 命名卷中。`docker compose down` 不会删除数据库；`docker compose down -v` 会永久删除数据库。
+
+数据库目录只能由一个应用实例使用，不要增加 `disaster-alert` 服务的副本数。Compose 会等待服务优雅退出并完成数据库刷盘。
+
+### 迁移旧版 sled 数据
+
+以下步骤适用于手动部署。只迁移旧版订阅时，先编译迁移工具：
+
+```bash
+cargo build --release --features migration --bin disaster-alert-migrate
+```
+
+停止旧服务后执行：
+
+```bash
+./target/release/disaster-alert-migrate \
+  ./data/disaster-alert.db/ \
+  ./data/disaster-alert.fjall
+```
+
+迁移完成后，将 `DB_PATH` 指向新目录。迁移工具只迁移订阅，不迁移旧通知任务和历史记录。迁移期间不要同时运行新旧服务。
 
 ## 配置
 
-应用启动时自动读取当前工作目录的 `.env`，也支持由 shell 或进程管理器设置环境变量。进程环境变量的优先级高于 `.env`，`.env` 不存在时使用进程环境变量或默认值：
+应用会读取当前工作目录下的 `.env`。进程环境变量优先于 `.env`；完整示例见 [.env.example](.env.example)。
 
-```bash
-cp .env.example .env
-vim .env
-./target/release/disaster-alert
-```
-
-配置值会在启动时校验；`.env` 语法错误、数值格式错误、重连下限大于上限、非正波速、无效并发上限等会直接导致服务启动失败。服务由其他目录启动时，需要将工作目录设置为 `.env` 所在目录，或直接通过进程管理器注入环境变量。
-
-`BARK_URL_ALLOWLIST` 支持 HTTP/HTTPS、域名或 IP、显式端口和反向代理子路径，例如 `https://api.day.app`、`http://192.168.1.10:8080`、`https://example.com/bark`。不允许凭据、查询参数或 fragment；末尾 `/` 会被移除，推送时统一追加 `/push`。配置顺序会原样提供给网页端；网页端首次使用时选择第一项。服务端不会把第一项当作发送失败或历史地址失效时的回退目标。
+### 应用服务
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
+| `INSTANCE_TERMS_ACCEPTED` | `false` | 为 `false` 时拒绝新增和覆盖订阅，已有任务与取消订阅不受影响。设为 `true` 前须阅读“使用与部署责任” |
 | `SERVER_HOST` | `0.0.0.0` | 监听地址 |
 | `SERVER_PORT` | `30010` | 服务端口 |
-| `SHUTDOWN_TIMEOUT_SECONDS` | `15` | 任务排空的最长等待秒数，也是最终数据库刷新超时失败的判定阈值，范围 `1..=300`；已开始的刷新仍会完成后再退出 |
-| `ALLOWED_ORIGINS` | (空) | 允许跨域访问 API 的前端 Origin，多个值用逗号分隔；空表示不额外开放跨域 |
-| `DB_PATH` | `./data/disaster-alert.db` | 灾害订阅数据库路径 |
-| `BARK_URL_ALLOWLIST` | `https://api.day.app` | 前端可选的 Bark 基础 URL 有序白名单，支持 HTTP/HTTPS、端口、IP 和反代子路径；多个值用逗号分隔 |
-| `BARK_SOUND` | (空) | Bark 铃声名称，空表示使用默认 |
-| `BARK_VOLUME` | `10` | Bark 推送音量 (0-10) |
-| `BARK_GROUP` | `灾害预警` | Bark 推送分组名 |
-| `BARK_CALL` | `true` | 是否触发 Bark 通话级别推送；默认重复播放通知铃声 |
-| `BARK_ICON_URL` | (空) | Bark 通知图标的公网 HTTPS 地址，例如 `https://your-domain.example/img/icon.png` |
-| `WOLFX_WEBSOCKET_URL` | `wss://ws-api.wolfx.jp/all_eew` | Wolfx 聚合地震预警 WebSocket 地址 |
+| `SERVER_PUBLISH_HOST` | `127.0.0.1` | Docker Compose 发布端口时使用的宿主机地址；不使用 Compose 时忽略 |
+| `ALLOWED_ORIGINS` | 空 | 允许访问 API 的前端 Origin，多个值用逗号分隔 |
+| `DB_PATH` | `./data/disaster-alert.fjall` | 数据库目录；同一目录只能由一个应用实例使用 |
+| `SHUTDOWN_TIMEOUT_SECONDS` | `15` | 服务关闭时的最长等待时间，范围 `1..=300` 秒 |
+
+### Bark
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `BARK_URL_ALLOWLIST` | `https://api.day.app` | 网页端可以选择的 Bark 服务地址，多个值用逗号分隔 |
+| `BARK_SOUND` | 空（`.env.example` 为 `alarm`） | Bark 铃声名称，空表示使用默认铃声 |
+| `BARK_VOLUME` | `10` | 通知音量，范围 `0..=10` |
+| `BARK_GROUP` | `灾害预警` | Bark 通知分组名 |
+| `BARK_CALL` | `true` | 是否为非静默灾害通知启用 Bark 通话级提醒 |
+| `BARK_ICON_URL` | 空 | 可选的 Bark 通知自定义图标 HTTP/HTTPS 地址（可指向本服务的 `/img/icon.png`） |
+| `ALERT_DETAIL_BASE_URL` | 必填 | Bark 客户端能够访问的通知详情页根地址，部署时使用 HTTPS |
+| `ALERT_SIGNING_KEY` | 必填 | 32 字节、无填充的 URL-safe Base64 私钥 |
+
+`BARK_URL_ALLOWLIST` 支持域名、IP、端口和反向代理子路径，例如：
+
+```dotenv
+BARK_URL_ALLOWLIST=https://api.day.app,http://192.168.1.10:8080,https://example.com/bark
+```
+
+### Jian Project 与历史 FAN Studio
+
+前往 [Jian Project 鉴权门户](https://auth.sismotide.top/) 申请一次性登录密钥（`lk_...`）或长期刷新令牌（`rt_...`），填入 `.env` 的 `JIAN_LOGIN_KEY` 或 `JIAN_REFRESH_TOKEN`。首次通过 `JIAN_LOGIN_KEY` 兑换成功后，系统会自动将新的 `rt_...` 持久化至 `JIAN_TOKEN_STORE_PATH`（默认位于 `DB_PATH` 同级目录的 `jian-project-token.json`），后续自动刷新并支持主备节点无感切换。
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
 | `JIAN_ENABLED` | `true` | 是否启用 Jian Project 多源通道 |
-| `JIAN_PRIMARY_WEBSOCKET_URL` | `wss://api.sismotide.top/all` | Jian Project 主服务器 `/all` 聚合地址 |
-| `JIAN_BACKUP_WEBSOCKET_URL` | `wss://api.jianproject.cloud/all` | Jian Project 备用服务器 `/all` 聚合地址（留空表示不启用备服） |
-| `JIAN_SERVER_PREFERENCE` | `auto` | 主备连接偏好：`auto`（自动切换并保持可用节点）/ `primary_first` / `backup_first` |
-| `JIAN_PRIMARY_AUTH_URL` | `https://auth.sismotide.top` | Jian Project 主鉴权服务地址（用于登录密钥兑换及主服换取访问令牌） |
-| `JIAN_BACKUP_AUTH_URL` | `https://auth.jianproject.cloud` | Jian Project 备用鉴权服务地址（连接备服时自动向该地址换取访问令牌） |
-| `JIAN_REFRESH_TOKEN` | (空) | Jian Project 长期 Token（`rt_...`，有效期约 180 天）；与 `JIAN_LOGIN_KEY` 二选一 |
-| `JIAN_LOGIN_KEY` | (空) | 在 `https://auth.sismotide.top/` 自助申请的一次性登录密钥（`lk_...`），首次启动自动兑换 `rt_...` 并落盘 |
-| `JIAN_TOKEN_STORE_PATH` | `<DB_PATH目录>/jian-project-token.json` | 自动兑换后的长期 Token 持久化文件（Unix 权限 `0600`） |
-| `JIAN_TYPHOON_POLL_SECONDS` | `120` | Jian Project 活跃台风接口 `/get/typhoon.json` 轮询间隔秒数，`0` 为关闭，非 `0` 须 `>= 10` |
-| `FANSTUDIO_ENABLED` | `false` | 是否启用历史 FAN Studio 通道（官方多源已停运，默认关闭；存量 `fanstudio.*` 白名单订阅会自动兼容映射到 `jian.*`） |
-| `FANSTUDIO_WEBSOCKET_URL` | `wss://ws.fanstudio.tech/all` | 历史 FAN Studio 聚合 WebSocket 地址（仅在 `FANSTUDIO_ENABLED=true` 时生效） |
-| `RECONNECT_MIN_SECONDS` | `1` | 重连最小间隔秒数 |
-| `RECONNECT_MAX_SECONDS` | `30` | 指数退避重连最大间隔秒数 |
+| `JIAN_PRIMARY_WEBSOCKET_URL` | `wss://api.sismotide.top/all` | 主节点 WebSocket 地址 |
+| `JIAN_BACKUP_WEBSOCKET_URL` | `wss://api.jianproject.cloud/all` | 备用节点 WebSocket 地址 |
+| `JIAN_SERVER_PREFERENCE` | `auto` | 主备策略：`auto`、`primary_first` 或 `backup_first` |
+| `JIAN_PRIMARY_AUTH_URL` | `https://auth.sismotide.top` | 主鉴权服务地址 |
+| `JIAN_BACKUP_AUTH_URL` | `https://auth.jianproject.cloud` | 备用鉴权服务地址 |
+| `JIAN_REFRESH_TOKEN` | 空 | 长期刷新令牌（`rt_...`），显式配置时优先级高于 `JIAN_LOGIN_KEY` 与本地持久化文件 |
+| `JIAN_LOGIN_KEY` | 空 | 一次性登录密钥（`lk_...`），首次启动自动兑换并落盘 |
+| `JIAN_TOKEN_STORE_PATH` | `<DB_PATH 同级>/jian-project-token.json` | 长期刷新令牌持久化路径 |
+| `JIAN_TYPHOON_POLL_SECONDS` | `120` | 活跃台风 HTTP 轮询间隔秒数（`0` 表示关闭，非 `0` 须 `>= 10`） |
+| `FANSTUDIO_ENABLED` | `false` | 历史 FAN Studio 通道开关；关闭时旧订阅中的 `fanstudio.*` 来源会自动兼容匹配对应 `jian.*` 事件 |
+
+### 灾害数据
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `RECONNECT_MIN_SECONDS` | `1` | 数据源断开后的最小重连间隔 |
+| `RECONNECT_MAX_SECONDS` | `30` | 数据源断开后的最大重连间隔 |
 | `PUSH_UPDATES` | `false` | 是否推送同一事件的后续报告 |
-| `UPDATE_MIN_REPORT_GAP` | `1` | 同事件两次推送之间至少间隔的报告数 |
-| `IGNORE_TRAINING` | `true` | 是否跳过演练事件 |
-| `IGNORE_CANCEL` | `false` | 是否跳过取消/解除事件；通常应保留解除通知 |
-| `P_WAVE_KM_S` | `6.0` | P 波传播速度 (km/s) |
-| `S_WAVE_KM_S` | `3.5` | S 波传播速度 (km/s) |
-| `STALE_ORIGIN_SECONDS` | `600` | 发震时间超过该秒数视为过期 |
-| `DEDUP_KEEP_MINUTES` | `120` | 事件去重窗口分钟数 |
-| `MAX_CONCURRENT_NOTIFICATIONS` | `200` | 并发推送上限；实际值不会超过 `HTTP_POOL_SIZE` |
-| `HTTP_POOL_SIZE` | `200` | HTTP 连接池大小 |
-| `REVERSE_GEOCODING_ENABLED` | `true` | 选点或定位后是否自动解析省、市、区；关闭后仍可手动填写 |
-| `REVERSE_GEOCODING_URL` | `https://nominatim.openstreetmap.org/reverse` | Nominatim 兼容的反向地理编码端点；生产环境可改为自建服务 |
+| `UPDATE_MIN_REPORT_GAP` | `1` | 后续报告至少间隔多少个报告编号才再次推送 |
+| `IGNORE_TRAINING` | `true` | 是否忽略演练信息 |
+| `IGNORE_CANCEL` | `false` | 是否忽略取消或解除信息，通常应保持 `false` |
+| `STALE_ORIGIN_SECONDS` | `600` | 忽略起震时间超过该秒数的地震预警 |
+| `P_WAVE_KM_S` | `6.0` | P 波估算速度，单位 km/s |
+| `S_WAVE_KM_S` | `3.5` | S 波估算速度，单位 km/s |
+
+其余环境变量用于数据保留、Bark 并发和反向地理编码，默认值见 [.env.example](.env.example)。
+
+## 安全与隐私
+
+服务会保存 Bark Key、监测地点和通知规则。通知详情 URL 包含访问凭据，反向代理、CDN、WAF、APM 和分析系统不得记录 `/incidents/` 路径的完整 URL。
+
+- 不要提交真实 `.env`、数据库、Bark Key 或签名私钥
+- 不要在日志、截图、Issue 或测试数据中使用真实 Bark Key、用户位置或通知详情 URL
+- 修改 `ALERT_SIGNING_KEY` 后，之前发送的详情链接会失效
+- 统计接口只返回聚合数量，系统不提供通过 Bark Key 查询订阅内容的接口
+
+## 使用与部署责任
+
+本仓库提供可独立部署的软件源代码。项目维护者不运营、控制或认可第三方使用本项目搭建的实时灾害信息、订阅、通知或预警服务。
+
+将 `INSTANCE_TERMS_ACCEPTED=true` 写入部署环境，表示实例运营者明确确认：
+
+- 启用实时数据或向他人提供服务前，应自行核查部署地、服务对象所在地及数据来源所在地适用的法律法规，并取得主管部门和数据提供方要求的许可或授权
+- 实例运营者对数据接入、内容展示、通知发送、个人信息处理、数据保存和服务对象范围承担责任；自部署不等于获准向社会发布预警
+- 本项目及其处理的信息可能延迟、缺失或误报，不属于官方预警，也不应作为唯一的灾害预警、安全决策或应急行动依据
+
+该环境变量只记录部署者的明确确认，不能替代法律评估、行政许可、数据授权或个人信息处理依据，也不能证明某项部署当然合法。若部署者不能确认上述事项，应保持默认值 `false`，并停止对外提供实时功能。
 
 ## API
 
-所有接口返回统一 JSON：
-
-```json
-{
-  "success": true,
-  "message": "订阅已保存，确认通知已发送",
-  "data": {}
-}
-```
-
-网页通过 `GET /api/reverse-geocode?latitude=...&longitude=...` 自动补全监测地点的行政区域。后端代理并缓存结果，不会把第三方地址直接暴露给浏览器；外部服务不可用时仍可手动填写并保存订阅。
-
-失败时 `success` 为 `false`，`data` 字段省略，`message` 返回可展示的错误原因
-
-| 方法 | 路径 | 用途 | 成功响应 |
-| --- | --- | --- | --- |
-| `POST` | `/api/subscribe` | 发送 Bark 接收测试通知成功后创建或覆盖订阅 | `200` |
-| `POST` | `/api/test-alert` | 使用当前页面的单条灾害规则发送模拟预警，不保存订阅 | `200` |
-| `GET` | `/api/bark-urls` | 返回网页端可选择的 Bark URL 白名单 | `200` |
-| `GET` | `/api/subscription-options` | 返回灾害类别、来源目录和默认阈值 | `200` |
-| `DELETE` | `/api/unsubscribe` | 按 Bark 服务与 Key 删除订阅 | `200` |
-| `GET` | `/api/stats` | 返回订阅总数 | `200` |
-| `GET` | `/api/status` | 返回 Wolfx、Jian Project（含当前活跃主备节点）及历史 FAN Studio 渠道的连接、消息、解析错误、重连和队列背压指标 | `200` |
-| `GET` | `/health` | 健康检查 | `200` |
-
-### `POST /api/subscribe`
-
-请求体：
-
-```json
-{
-  "destination": {
-    "type": "bark",
-    "base_url": "https://api.day.app",
-    "device_key": "key"
-  },
-  "targets": [
-    {
-      "label": "东京",
-      "point": { "latitude": 35.6, "longitude": 139.6 },
-      "region": { "province": "东京都", "city": "东京", "district": "" }
-    }
-  ],
-  "alerts": [
-    {
-      "category": "earthquake_warning",
-      "sources": { "mode": "all" },
-      "estimated_intensity_bands": [
-        { "min": 1, "max": 1, "interruption_level": "passive" },
-        { "min": 2, "max": 2, "interruption_level": "active" },
-        { "min": 3, "max": 7, "interruption_level": "critical" }
-      ]
-    },
-    {
-      "category": "earthquake_report",
-      "sources": { "mode": "include", "ids": ["jian.cenc", "jian.usgs"] },
-      "min_magnitude": 4.5
-    },
-    {
-      "category": "weather_warning",
-      "sources": { "mode": "all" },
-      "min_severity": 2,
-      "fallback_radius_km": 100
-    },
-    {
-      "category": "tsunami",
-      "sources": { "mode": "all" },
-      "min_severity": 2
-    },
-    {
-      "category": "typhoon",
-      "sources": { "mode": "all" },
-      "max_center_distance_km": 300
-    }
-  ]
-}
-```
-
-字段说明：
-
-| 字段 | 当前请求要求 | 说明 |
+| 方法 | 路径 | 用途 |
 | --- | --- | --- |
-| `destination` | 是 | 推送目的地。当前仅支持 `type: "bark"` |
-| `destination.base_url` | 是 | 必须精确匹配后端 `BARK_URL_ALLOWLIST` 中规范化后的 URL |
-| `destination.device_key` | 是 | Bark Key，只允许字母和数字，最长 64 字符 |
-| `targets` | 是 | 监测目标列表，至少 1 个、最多 3 个 |
-| `targets[].label` | 否 | 地点名称，最多 80 个字符 |
-| `targets[].point` | 是 | 有效坐标范围为纬度 `-90..90`、经度 `-180..180` |
-| `targets[].region` | 否 | 省、市、区字段，用于天气和海啸行政区匹配 |
-| `alerts` | 是 | 启用的灾害规则。未出现的灾种不订阅，类别不能重复 |
-| `alerts[].sources` | 是 | 来源选择。`all` 表示包括将来新增的同类来源；`include` 为固定来源白名单 |
-| `earthquake_warning.estimated_intensity_bands` | 是 | 最多 3 条、范围为 `0..7`、不能重叠。未覆盖的烈度不发送通知 |
-| `earthquake_report.min_magnitude` | 是 | 最低震级，范围 `0..10` |
-| `weather_warning.min_severity` / `tsunami.min_severity` | 是 | 最低严重度，范围 `1..4` |
-| `weather_warning.fallback_radius_km` | 是 | 未提供行政区命中时的坐标回退半径，范围 `1..2000` 公里 |
-| `typhoon.max_center_distance_km` | 是 | 台风中心最大距离，范围 `1..3000` 公里 |
+| `POST` | `/api/subscribe` | 创建或覆盖订阅 |
+| `POST` | `/api/test-alert` | 按单条灾害规则发送模拟测试通知（不保存订阅） |
+| `DELETE` | `/api/unsubscribe` | 删除订阅 |
+| `GET` | `/api/bark-urls` | 获取可用的 Bark 服务地址 |
+| `GET` | `/api/subscription-options` | 获取灾种、来源和默认规则 |
+| `GET` | `/api/reverse-geocode` | 根据坐标查询行政区 |
+| `GET` | `/api/search-locations` | 根据地址关键字搜索候选监测地点 |
+| `GET` | `/api/status` | 获取订阅总数、数据源（含 Jian Project 主备状态）和后台任务状态 |
+| `GET` | `/health` | 健康检查 |
 
-说明：
+机器可读的接口规范见 [OpenAPI 3.1](docs/openapi.yaml)。大多数用户可以直接使用内置的网页。
 
-- 取消或解除事件只发送给此前成功收到同一事件的设备，不会重新按当前订阅规则匹配
-- 地震速报沿用全局候选订阅匹配；天气、海啸和台风的空间匹配分别由规则字段决定
-- `/api/subscription-options` 返回按灾种组织的来源目录及每种规则的完整默认值，Web 界面以此生成配置
-- 订阅身份是 `destination.base_url` 与 `destination.device_key` 的组合；同一 Key 可用于不同 Bark 服务，分别保存和删除
-- 订阅和退订 JSON 请求体上限为 32 KiB；超限或结构无效时返回统一 JSON `400`
-- Bark 接收测试通知使用 `timeSensitive` 级别以提高即时横幅的可见性，但不会使用灾害专用的 `BARK_SOUND`、`BARK_VOLUME` 或 `BARK_CALL`；最终是否显示横幅仍取决于设备的 Bark 通知权限和系统设置
+## 开发
 
-成功响应：
-
-```json
-{
-  "success": true,
-  "message": "订阅已保存，确认通知已发送",
-  "data": { "saved": true }
-}
+```bash
+cargo fmt --check
+cargo check --all-targets
+cargo test --all-targets
 ```
 
-常见失败：
-
-| 状态码 | 原因 |
-| --- | --- |
-| `400` | `destination.device_key` 为空、过长或包含非字母数字字符 |
-| `400` | Bark URL 无效或不在白名单中 |
-| `400` | 没有有效监测地点 |
-| `400` | 灾害规则为空、类别重复、来源不属于对应灾种或阈值超出范围 |
-| `502` | Bark 接收测试通知发送失败，订阅未保存 |
-| `500` | 数据库存储失败 |
-
-### `DELETE /api/unsubscribe`
-
-请求体：
-
-```json
-{
-  "destination": {
-    "type": "bark",
-    "base_url": "https://api.day.app",
-    "device_key": "key"
-  }
-}
-```
-
-成功响应：
-
-```json
-{
-  "success": true,
-  "message": "已取消订阅"
-}
-```
-
-常见失败：
-
-| 状态码 | 原因 |
-| --- | --- |
-| `400` | `destination` 无效，或其中的 Bark Key / Bark URL 无效 |
-| `404` | 当前 Bark 服务与 Key 没有对应订阅 |
-| `500` | 数据库删除失败 |
-
-### `GET /api/stats`
-
-返回订阅总数，不返回 Bark Key、位置、通知规则或订阅时间：
-
-```json
-{
-  "success": true,
-  "message": "统计成功",
-  "data": { "total_subscriptions": 12 }
-}
-```
-
-### `GET /health`
-
-健康检查只表示 HTTP 服务可响应：
-
-```json
-{
-  "success": true,
-  "message": "OK"
-}
-```
-
-### 隐私边界
-
-系统不提供「输入 Bark Key 查询订阅内容」的接口，Bark Key 不能反查用户位置、通知级别或订阅时间，详见 [CONTRIBUTING.md](CONTRIBUTING.md) 中的隐私确认
+更多开发约定见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ## 致谢
 
 - 数据源：[wolfx.jp](https://ws-api.wolfx.jp)
-- 数据源：[Jian Project](https://api.sismotide.top/)
+- 数据源：[Jian Project](https://auth.sismotide.top/)
+- 数据源：[成都高新减灾研究所](http://www.365icl.com/) / [成都市美幻科技有限公司](http://www.huania.com/)
+- 历史数据源：[FAN Studio](https://api.fanstudio.tech/doc/ws-api/#home)
+- 国界数据：[OpenStreetMap contributors](https://www.openstreetmap.org/copyright)（通过 `country-boundaries` 离线数据集提供）
 - 推送服务：[Bark](https://github.com/Finb/Bark)
-- 国界数据：[OpenStreetMap contributors](https://www.openstreetmap.org/copyright)，通过 `country-boundaries` 离线数据集提供

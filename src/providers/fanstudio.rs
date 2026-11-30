@@ -1,10 +1,15 @@
 use super::fanstudio_protocol::{parse_fanstudio_snapshot, parse_fanstudio_update_value};
+use super::reconnect;
 use crate::config::Config;
-use crate::services::{DisasterDispatcher, RuntimeStatus};
+use crate::models::ProviderChannel;
+use crate::providers::ProviderCursor;
+use crate::runtime::EventRuntime;
+use crate::runtime::RuntimeStatus;
+use crate::source_registry::SOURCES;
 use anyhow::Result;
 use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tokio_tungstenite::{
     connect_async_with_config,
@@ -12,34 +17,34 @@ use tokio_tungstenite::{
 };
 
 const MAX_WEBSOCKET_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
+const FANSTUDIO_WEBSOCKET_URL: &str = "wss://ws.fanstudio.tech/all";
 
 #[derive(Clone)]
-pub struct FanStudioSource {
+pub(crate) struct FanStudioSource {
+    /// 是否启用历史 FAN Studio 通道（默认关闭，避免已停运域名持续触发重连日志）
     enabled: bool,
-    dispatcher: DisasterDispatcher,
-    websocket_url: String,
+    event_runtime: EventRuntime,
     reconnect_min: Duration,
     reconnect_max: Duration,
     runtime_status: RuntimeStatus,
 }
 
 impl FanStudioSource {
-    pub fn new(
+    pub(crate) fn new(
         config: &Config,
-        dispatcher: DisasterDispatcher,
+        event_runtime: EventRuntime,
         runtime_status: RuntimeStatus,
     ) -> Self {
         Self {
             enabled: config.fanstudio_enabled,
-            dispatcher,
-            websocket_url: config.fanstudio_websocket_url.clone(),
+            event_runtime,
             reconnect_min: Duration::from_secs(config.reconnect_min_seconds),
             reconnect_max: Duration::from_secs(config.reconnect_max_seconds),
             runtime_status,
         }
     }
 
-    pub async fn run(&self, mut shutdown: watch::Receiver<bool>) -> Result<()> {
+    pub(crate) async fn run(&self, mut shutdown: watch::Receiver<bool>) -> Result<()> {
         if !self.enabled {
             tracing::info!(event = "fanstudio.disabled", "fanstudio.disabled");
             while !*shutdown.borrow() {
@@ -47,7 +52,6 @@ impl FanStudioSource {
                     break;
                 }
             }
-            self.runtime_status.fanstudio().set_connected(false);
             return Ok(());
         }
         let mut delay = self.reconnect_min;
@@ -57,7 +61,7 @@ impl FanStudioSource {
             }
             match self.connect_once(&mut delay, &mut shutdown).await {
                 Ok(true) => break,
-                Ok(false) => delay = self.reconnect_min,
+                Ok(false) => {}
                 Err(error) => tracing::error!(
                     event = "fanstudio.websocket_error",
                     error = ?error,
@@ -89,7 +93,7 @@ impl FanStudioSource {
         let connect = tokio::time::timeout(
             Duration::from_secs(10),
             connect_async_with_config(
-                &self.websocket_url,
+                FANSTUDIO_WEBSOCKET_URL,
                 Some(
                     WebSocketConfig::default()
                         .max_message_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES))
@@ -106,16 +110,29 @@ impl FanStudioSource {
             result = connect => result
                 .map_err(|error| anyhow::anyhow!("Fan Studio connection timed out: {error}"))??,
         };
-        *delay = self.reconnect_min;
         self.runtime_status.fanstudio().set_connected(true);
-        // A completed handshake proves the transport is healthy; do not retain outage backoff.
+        let connected_at = Instant::now();
         tracing::info!(
             event = "fanstudio.connected",
-            websocket_url = %self.websocket_url,
+            websocket_url = FANSTUDIO_WEBSOCKET_URL,
             "fanstudio.connected"
         );
         let (mut write, mut read) = socket.split();
-        let mut source_md5 = HashMap::new();
+        let outcome: Result<bool> = async {
+            let mut streams = SOURCES
+            .iter()
+            .filter(|source| source.channel == ProviderChannel::FanStudio)
+            .map(|source| source.provider_key.to_string())
+            .collect::<Vec<_>>();
+        streams.sort_unstable();
+        streams.dedup();
+        let mut source_md5 = self
+            .event_runtime
+            .provider_cursors(ProviderChannel::FanStudio, streams)
+            .await?
+            .into_iter()
+            .map(|cursor| (cursor.stream, cursor.value))
+            .collect::<HashMap<_, _>>();
         loop {
             if *shutdown.borrow() {
                 return Ok(true);
@@ -166,17 +183,53 @@ impl FanStudioSource {
                             }
                         }
                         Some("initial_all" | "query_response") => {
-                            self.submit_snapshot(&envelope, &mut source_md5).await
+                            self.submit_snapshot(&envelope, &mut source_md5).await?
                         }
                         Some("update") if is_new_update(&envelope, &source_md5) => {
+                            let source = envelope
+                                .get("source")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or_default();
+                            if crate::source_registry::find_provider(
+                                ProviderChannel::FanStudio,
+                                source,
+                            )
+                            .is_none()
+                            {
+                                self.runtime_status.fanstudio().record_parse_error();
+                                tracing::warn!(
+                                    event = "fanstudio.unsupported_source",
+                                    source,
+                                    "fanstudio.unsupported_source"
+                                );
+                                continue;
+                            }
                             match parse_fanstudio_update_value(&envelope) {
                                 Ok(events) => {
-                                    if !self.dispatcher.submit_nonblocking_batch(events).await {
-                                        tracing::warn!(
-                                            event = "fanstudio.ingress_backpressure",
-                                            "fanstudio.ingress_backpressure"
+                                    let cursor = match update_cursor(&envelope) {
+                                        Ok(cursor) => cursor,
+                                        Err(error) => {
+                                            self.runtime_status.fanstudio().record_parse_error();
+                                            tracing::warn!(
+                                                event = "fanstudio.invalid_cursor",
+                                                error = ?error,
+                                                "fanstudio.invalid_cursor"
+                                            );
+                                            continue;
+                                        }
+                                    };
+                                    let accepted = self
+                                        .event_runtime
+                                        .submit_provider_batch(
+                                            ProviderChannel::FanStudio,
+                                            events,
+                                            cursor,
+                                        )
+                                        .await;
+                                    if !accepted {
+                                        anyhow::bail!(
+                                            "Fan Studio update was not durably committed"
                                         );
-                                        continue;
                                     }
                                     commit_update_revision(&envelope, &mut source_md5);
                                 }
@@ -196,27 +249,64 @@ impl FanStudioSource {
                 Message::Close(_) => break,
                 _ => {}
             }
+            reconnect::reset_after_healthy_uptime(
+                delay,
+                self.reconnect_min,
+                connected_at.elapsed(),
+            );
         }
-        Ok(false)
+            Ok(false)
+        }
+        .await;
+        reconnect::reset_after_healthy_uptime(delay, self.reconnect_min, connected_at.elapsed());
+        outcome
     }
 
     async fn submit_snapshot(
         &self,
         envelope: &serde_json::Value,
         source_md5: &mut HashMap<String, String>,
-    ) {
+    ) -> Result<()> {
         for (source, parsed) in parse_fanstudio_snapshot(envelope) {
             match parsed {
                 Ok(batch) => {
-                    let accepted = self.dispatcher.submit_snapshot_batch(batch.events).await;
-                    if accepted && let Some(md5) = batch.md5 {
+                    if !snapshot_is_new(&batch.source, batch.md5.as_deref(), source_md5) {
+                        continue;
+                    }
+                    let cursor = match batch.md5.as_deref() {
+                        Some(md5) => match ProviderCursor::new(&batch.source, md5) {
+                            Ok(cursor) => Some(cursor),
+                            Err(error) => {
+                                self.runtime_status.fanstudio().record_parse_error();
+                                tracing::warn!(event = "fanstudio.invalid_cursor", source, error = ?error, "fanstudio.invalid_cursor");
+                                continue;
+                            }
+                        },
+                        None => {
+                            // Preserve the disaster data even when the provider cannot supply a
+                            // replay cursor. The durable cursor remains unchanged.
+                            self.runtime_status.fanstudio().record_parse_error();
+                            tracing::warn!(
+                                event = "fanstudio.missing_snapshot_cursor",
+                                source,
+                                "fanstudio.missing_snapshot_cursor"
+                            );
+                            None
+                        }
+                    };
+                    let accepted = self
+                        .event_runtime
+                        .submit_provider_snapshot_batch(
+                            ProviderChannel::FanStudio,
+                            batch.events,
+                            cursor,
+                        )
+                        .await;
+                    if !accepted {
+                        anyhow::bail!("Fan Studio snapshot was not durably committed for {source}");
+                    }
+                    if let Some(md5) = batch.md5 {
                         source_md5.insert(batch.source, md5);
-                    } else if !accepted {
-                        tracing::warn!(
-                            event = "fanstudio.snapshot_backpressure",
-                            source,
-                            "fanstudio.snapshot_backpressure"
-                        );
                     }
                 }
                 Err(error) => {
@@ -225,7 +315,27 @@ impl FanStudioSource {
                 }
             }
         }
+        Ok(())
     }
+}
+
+fn snapshot_is_new(source: &str, md5: Option<&str>, source_md5: &HashMap<String, String>) -> bool {
+    !md5.is_some_and(|md5| source_md5.get(source).is_some_and(|current| current == md5))
+}
+
+fn update_cursor(envelope: &serde_json::Value) -> Result<ProviderCursor> {
+    let source = envelope
+        .get("source")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("Fan Studio update has no source"))?;
+    if crate::source_registry::find_provider(ProviderChannel::FanStudio, source).is_none() {
+        anyhow::bail!("Fan Studio update has unsupported source {source}");
+    }
+    let md5 = envelope
+        .get("md5")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("Fan Studio update has no md5"))?;
+    ProviderCursor::new(source, md5)
 }
 
 fn is_new_update(envelope: &serde_json::Value, source_md5: &HashMap<String, String>) -> bool {
@@ -268,5 +378,34 @@ mod tests {
         commit_update_revision(&first, &mut revisions);
         assert!(!is_new_update(&duplicate, &revisions));
         assert!(is_new_update(&next, &revisions));
+    }
+
+    #[test]
+    fn suppresses_identical_snapshots_but_accepts_cursorless_data() {
+        let revisions = HashMap::from([("cenc".to_string(), "a".to_string())]);
+        assert!(!snapshot_is_new("cenc", Some("a"), &revisions));
+        assert!(snapshot_is_new("cenc", Some("b"), &revisions));
+        assert!(snapshot_is_new("cenc", None, &revisions));
+    }
+
+    #[test]
+    fn rejects_unknown_update_cursor_sources() {
+        let unknown = serde_json::json!({"source":"unknown","md5":"a"});
+        assert!(update_cursor(&unknown).is_err());
+    }
+
+    #[test]
+    fn fanstudio_registry_streams_are_unique() {
+        let all_streams = SOURCES
+            .iter()
+            .filter(|source| source.channel == ProviderChannel::FanStudio)
+            .map(|source| source.provider_key)
+            .collect::<Vec<_>>();
+        let streams = all_streams
+            .iter()
+            .copied()
+            .collect::<std::collections::HashSet<_>>();
+        assert!(!streams.is_empty());
+        assert_eq!(streams.len(), all_streams.len());
     }
 }

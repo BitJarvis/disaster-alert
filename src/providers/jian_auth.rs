@@ -107,8 +107,8 @@ impl fmt::Display for JianAuthError {
 
 impl std::error::Error for JianAuthError {}
 
-/// 持久化到本地磁盘的长期 Token 元数据
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// 持久化到本地磁盘的长期 Token 元数据（不派生 `Debug` 防止刷新令牌意外落入调试日志）
+#[derive(Clone, Serialize, Deserialize)]
 struct PersistedToken {
     refresh_token: String,
     /// 长期 Token 过期时刻（Unix 秒，UTC；0 表示未知）
@@ -642,14 +642,26 @@ async fn save_persisted_token(path: &Path, token: PersistedToken) {
         let encoded = serde_json::to_string_pretty(&token)
             .context("failed to serialize Jian persisted token")?;
         let tmp_path = path.with_extension("json.tmp");
-        std::fs::write(&tmp_path, encoded)
-            .with_context(|| format!("failed to write {}", tmp_path.display()))?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let permissions = std::fs::Permissions::from_mode(0o600);
-            std::fs::set_permissions(&tmp_path, permissions)
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp_path)
+                .with_context(|| format!("failed to open {}", tmp_path.display()))?;
+            file.write_all(encoded.as_bytes())
+                .with_context(|| format!("failed to write {}", tmp_path.display()))?;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
                 .with_context(|| format!("failed to chmod {}", tmp_path.display()))?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&tmp_path, encoded)
+                .with_context(|| format!("failed to write {}", tmp_path.display()))?;
         }
         std::fs::rename(&tmp_path, &path).with_context(|| {
             format!(

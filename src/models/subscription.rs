@@ -45,7 +45,8 @@ impl NotificationDestination {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DestinationId {
     pub base_url: String,
     pub device_key: String,
@@ -89,8 +90,10 @@ pub enum AlertRule {
     EarthquakeReport {
         sources: SourceSelection,
         min_magnitude: f64,
+        /// 地震速报的地域筛选范围（反序列化缺省时为 `All` 以兼容历史订阅）
         #[serde(default)]
         scope: EarthquakeReportScope,
+        /// `Nearby` / `ChinaOrNearby` 模式下的最大震中距离（公里，默认 300）
         #[serde(default = "default_earthquake_report_distance_km")]
         max_distance_km: f64,
     },
@@ -176,17 +179,35 @@ impl AlertRule {
     }
 }
 
+/// 地震速报地域筛选范围
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EarthquakeReportScope {
+    /// 全球全部地震（历史订阅缺省值）
     #[default]
     All,
+    /// 仅震中位于中国境内的地震
     China,
+    /// 仅震中距离任一监测点不超过 `max_distance_km` 的地震
     Nearby,
+    /// 震中位于中国境内，或距离任一监测点不超过 `max_distance_km` 的地震
     ChinaOrNearby,
 }
 
-const fn default_earthquake_report_distance_km() -> f64 {
+impl EarthquakeReportScope {
+    /// 返回用于详情页和通知展示的中文范围名称
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部地震",
+            Self::China => "仅中国境内",
+            Self::Nearby => "仅监测点附近",
+            Self::ChinaOrNearby => "中国境内或监测点附近",
+        }
+    }
+}
+
+/// 地震速报附近筛选默认距离（公里）
+pub(crate) const fn default_earthquake_report_distance_km() -> f64 {
     300.0
 }
 
@@ -198,13 +219,16 @@ pub enum SourceSelection {
 }
 
 impl SourceSelection {
-    /// 判断指定来源 ID 是否在订阅范围内；若历史订阅包含旧 FAN Studio 来源 ID，
-    /// 则自动桥接匹配对应的 Jian Project 来源，避免存量订阅在渠道迁移后断流
-    pub fn includes(&self, source: &str) -> bool {
+    /// 判断给定来源 ID 是否被当前来源选择覆盖；
+    /// 对已停运的旧 `fanstudio.*` 白名单条目，自动兼容其等价的 `jian.*` 活跃来源
+    #[cfg(any(test, feature = "migration"))]
+    pub fn includes(&self, source_id: &str) -> bool {
         match self {
             Self::All => true,
             Self::Include { ids } => ids.iter().any(|id| {
-                id == source || crate::source_registry::legacy_equivalent(id) == Some(source)
+                id == source_id
+                    || crate::source_registry::legacy_equivalent(id)
+                        .is_some_and(|equivalent| equivalent == source_id)
             }),
         }
     }
@@ -270,11 +294,7 @@ impl Subscription {
             .find(|alert| alert.category() == category)
     }
 
-    pub fn source_enabled(&self, category: DisasterCategory, source: &str) -> bool {
-        self.alert(category)
-            .is_some_and(|alert| alert.sources().includes(source))
-    }
-
+    #[cfg(test)]
     pub fn interruption_level_for_intensity(
         &self,
         estimated_intensity: u8,
@@ -351,6 +371,9 @@ fn validate_target(target: &MonitoringTarget) -> Result<(), String> {
         ("城市", &target.region.city),
         ("区县", &target.region.district),
     ] {
+        if value.chars().any(char::is_control) {
+            return Err(format!("监测地点{label}不能包含控制字符"));
+        }
         if value.chars().count() > MAX_TARGET_FIELD_CHARS {
             return Err(format!(
                 "监测地点{label}最多 {MAX_TARGET_FIELD_CHARS} 个字符"
@@ -478,6 +501,7 @@ pub struct SubscribeRequest {
     pub alerts: Vec<AlertRule>,
 }
 
+/// 单条灾害预警规则测试请求（不落库保存订阅，仅向当前设备发送模拟通知）
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TestAlertRequest {
@@ -668,7 +692,7 @@ mod tests {
                 "type": "bark",
                 "base_url": "https://api.day.app",
                 "device_key": "abc123",
-                "legacy_option": true
+                "unknown_option": true
             },
             "targets": [],
             "alerts": []
@@ -729,43 +753,5 @@ mod tests {
             }))
             .is_err()
         );
-    }
-
-    #[test]
-    fn legacy_fanstudio_allowlists_remain_valid_and_match_jian_sources() {
-        let legacy = subscription(vec![
-            AlertRule::EarthquakeWarning {
-                sources: SourceSelection::Include {
-                    ids: vec!["fanstudio.jma".to_string()],
-                },
-                estimated_intensity_bands: vec![IntensityBand {
-                    min: 3,
-                    max: 7,
-                    interruption_level: InterruptionLevel::Critical,
-                }],
-            },
-            AlertRule::EarthquakeReport {
-                sources: SourceSelection::Include {
-                    ids: vec!["fanstudio.cenc".to_string()],
-                },
-                min_magnitude: 4.5,
-                scope: EarthquakeReportScope::All,
-                max_distance_km: 300.0,
-            },
-            AlertRule::WeatherWarning {
-                sources: SourceSelection::Include {
-                    ids: vec!["fanstudio.weatheralarm".to_string()],
-                },
-                min_severity: 2,
-                fallback_radius_km: 100.0,
-            },
-        ]);
-
-        assert!(legacy.validate().is_ok());
-        assert!(legacy.source_enabled(DisasterCategory::EarthquakeWarning, "jian.jma-eew"));
-        assert!(!legacy.source_enabled(DisasterCategory::EarthquakeWarning, "jian.cea"));
-        assert!(legacy.source_enabled(DisasterCategory::EarthquakeReport, "jian.cenc"));
-        assert!(!legacy.source_enabled(DisasterCategory::EarthquakeReport, "jian.usgs"));
-        assert!(legacy.source_enabled(DisasterCategory::WeatherWarning, "jian.weather"));
     }
 }

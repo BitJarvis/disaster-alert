@@ -3,41 +3,58 @@ use serde::Serialize;
 
 /// 单个上游灾害数据源的注册定义
 #[derive(Debug, Clone, Copy)]
-pub struct SourceDefinition {
-    pub id: &'static str,
-    pub provider_key: &'static str,
-    pub channel: ProviderChannel,
-    pub category: DisasterCategory,
-    pub group_id: &'static str,
-    pub group_label: &'static str,
-    pub label: &'static str,
-    /// 标记已停运的历史来源：保留用于校验存量订阅，但不再暴露给前端订阅选项
-    pub legacy: bool,
+pub(crate) struct SourceDefinition {
+    /// 全局唯一来源 ID（如 `jian.cenc`、`wolfx.cenc_eew`）
+    pub(crate) id: &'static str,
+    /// 对应上游协议内的原始源键（如 `cenc`、`jma-eew`）
+    pub(crate) provider_key: &'static str,
+    /// 所属上游数据渠道
+    pub(crate) channel: ProviderChannel,
+    /// 所属灾种分类
+    pub(crate) category: DisasterCategory,
+    /// 前端展示分组 ID
+    pub(crate) group_id: &'static str,
+    /// 前端展示分组名称
+    pub(crate) group_label: &'static str,
+    /// 前端展示来源名称
+    pub(crate) label: &'static str,
+    /// 当事件时间不含显式时区偏移时使用的默认 UTC 偏移秒数（`None` 表示必须自带时区）
+    pub(crate) default_utc_offset_seconds: Option<i64>,
+    /// 是否为已停运历史来源（保留以校验与兼容存量订阅，但不在前端选项中暴露）
+    pub(crate) legacy: bool,
 }
 
+/// 前端订阅界面使用的来源分组
 #[derive(Debug, Clone, Serialize)]
-pub struct SourceGroup {
-    pub id: &'static str,
-    pub label: &'static str,
-    pub sources: Vec<SourceOption>,
+pub(crate) struct SourceGroup {
+    pub(crate) id: &'static str,
+    pub(crate) label: &'static str,
+    pub(crate) sources: Vec<SourceOption>,
 }
 
+/// 前端订阅界面使用的灾种配置选项
 #[derive(Debug, Clone, Serialize)]
-pub struct CategoryOption {
-    pub id: &'static str,
-    pub label: &'static str,
-    pub source_groups: Vec<SourceGroup>,
-    pub default_alert: AlertRule,
+pub(crate) struct CategoryOption {
+    pub(crate) id: &'static str,
+    pub(crate) label: &'static str,
+    pub(crate) source_groups: Vec<SourceGroup>,
+    pub(crate) default_alert: AlertRule,
 }
 
+/// 前端订阅界面展示的单个来源选项
 #[derive(Debug, Clone, Copy, Serialize)]
-pub struct SourceOption {
-    pub id: &'static str,
-    pub label: &'static str,
+pub(crate) struct SourceOption {
+    pub(crate) id: &'static str,
+    pub(crate) label: &'static str,
+}
+
+/// 查询指定来源在未提供显式时区偏移时的默认 UTC 偏移秒数
+pub(crate) fn default_utc_offset_seconds(source: &str) -> Option<i64> {
+    find(source).and_then(|definition| definition.default_utc_offset_seconds)
 }
 
 macro_rules! source {
-    ($id:literal, $key:literal, $channel:ident, $category:ident, $group:literal, $group_label:literal, $label:literal) => {
+    ($id:literal, $key:literal, $channel:ident, $category:ident, $group:literal, $group_label:literal, $label:literal, $offset:expr) => {
         SourceDefinition {
             id: $id,
             provider_key: $key,
@@ -46,10 +63,11 @@ macro_rules! source {
             group_id: $group,
             group_label: $group_label,
             label: $label,
+            default_utc_offset_seconds: $offset,
             legacy: false,
         }
     };
-    (legacy $id:literal, $key:literal, $channel:ident, $category:ident, $group:literal, $group_label:literal, $label:literal) => {
+    (legacy $id:literal, $key:literal, $channel:ident, $category:ident, $group:literal, $group_label:literal, $label:literal, $offset:expr) => {
         SourceDefinition {
             id: $id,
             provider_key: $key,
@@ -58,13 +76,14 @@ macro_rules! source {
             group_id: $group,
             group_label: $group_label,
             label: $label,
+            default_utc_offset_seconds: $offset,
             legacy: true,
         }
     };
 }
 
-/// 全部受支持的上游灾害数据源注册表（前端选项仅展示非 legacy 的活跃来源）
-pub const SOURCES: &[SourceDefinition] = &[
+/// 全部受支持的上游灾害数据源注册表（前端选项仅展示非 legacy 活跃来源）
+pub(crate) const SOURCES: &[SourceDefinition] = &[
     // --- Wolfx 地震预警 ---
     source!(
         "wolfx.jma_eew",
@@ -73,7 +92,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeWarning,
         "wolfx-earthquake-warning",
         "Wolfx 地震预警",
-        "Wolfx 日本气象厅"
+        "Wolfx 日本气象厅",
+        Some(9 * 3600)
     ),
     source!(
         "wolfx.sc_eew",
@@ -82,7 +102,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeWarning,
         "wolfx-earthquake-warning",
         "Wolfx 地震预警",
-        "Wolfx 四川地震局"
+        "Wolfx 四川地震局",
+        Some(8 * 3600)
     ),
     source!(
         "wolfx.cenc_eew",
@@ -91,7 +112,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeWarning,
         "wolfx-earthquake-warning",
         "Wolfx 地震预警",
-        "Wolfx 中国地震台网"
+        "Wolfx 中国地震台网",
+        Some(8 * 3600)
     ),
     source!(
         "wolfx.fj_eew",
@@ -100,7 +122,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeWarning,
         "wolfx-earthquake-warning",
         "Wolfx 地震预警",
-        "Wolfx 福建地震局"
+        "Wolfx 福建地震局",
+        Some(8 * 3600)
     ),
     source!(
         "wolfx.cq_eew",
@@ -109,9 +132,23 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeWarning,
         "wolfx-earthquake-warning",
         "Wolfx 地震预警",
-        "Wolfx 重庆地震局"
+        "Wolfx 重庆地震局",
+        Some(8 * 3600)
+    ),
+    // --- Huania 地震预警 ---
+    source!(
+        "huania.earlywarning",
+        "earlywarning",
+        Huania,
+        EarthquakeWarning,
+        "huania-earthquake-warning",
+        "Huania 地震预警",
+        "Huania 地震预警",
+        None
     ),
     // --- Jian Project 地震预警 ---
+    // Jian Project 协议解析器会将所有数值时间戳统一格式化为 UTC+8，
+    // 对自带显式偏移（如 JMA +09:00）的字符串则保留原偏移由解析器优先采用。
     source!(
         "jian.cea",
         "cea",
@@ -119,7 +156,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeWarning,
         "jian-earthquake-warning",
         "Jian Project 地震预警",
-        "中国地震预警网"
+        "中国地震预警网",
+        Some(8 * 3600)
     ),
     source!(
         "jian.cea-pr",
@@ -128,7 +166,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeWarning,
         "jian-earthquake-warning",
         "Jian Project 地震预警",
-        "中国地震预警网省级分中心"
+        "中国地震预警网省级分中心",
+        Some(8 * 3600)
     ),
     source!(
         "jian.cwa-eew",
@@ -137,7 +176,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeWarning,
         "jian-earthquake-warning",
         "Jian Project 地震预警",
-        "台湾中央气象署预警"
+        "台湾中央气象署预警",
+        Some(8 * 3600)
     ),
     source!(
         "jian.jma-eew",
@@ -146,7 +186,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeWarning,
         "jian-earthquake-warning",
         "Jian Project 地震预警",
-        "日本气象厅紧急地震速报"
+        "日本气象厅紧急地震速报",
+        Some(8 * 3600)
     ),
     source!(
         "jian.sa",
@@ -155,7 +196,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeWarning,
         "jian-earthquake-warning",
         "Jian Project 地震预警",
-        "ShakeAlert"
+        "ShakeAlert",
+        Some(8 * 3600)
     ),
     source!(
         "jian.kma-eew",
@@ -164,7 +206,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeWarning,
         "jian-earthquake-warning",
         "Jian Project 地震预警",
-        "韩国气象厅预警"
+        "韩国气象厅预警",
+        Some(8 * 3600)
     ),
     source!(
         "jian.early-est",
@@ -173,7 +216,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeWarning,
         "jian-earthquake-warning",
         "Jian Project 地震预警",
-        "INGV Early-est 快速定位"
+        "INGV Early-est 快速定位",
+        Some(8 * 3600)
     ),
     // --- Jian Project 地震速报 ---
     source!(
@@ -183,7 +227,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeReport,
         "jian-earthquake-report",
         "地震信息",
-        "中国地震台网测定"
+        "中国地震台网测定",
+        Some(8 * 3600)
     ),
     source!(
         "jian.yunnan",
@@ -192,7 +237,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeReport,
         "jian-earthquake-report",
         "地震信息",
-        "云南省地震局"
+        "云南省地震局",
+        Some(8 * 3600)
     ),
     source!(
         "jian.shanxi",
@@ -201,7 +247,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeReport,
         "jian-earthquake-report",
         "地震信息",
-        "山西省地震局"
+        "山西省地震局",
+        Some(8 * 3600)
     ),
     source!(
         "jian.beijing",
@@ -210,7 +257,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeReport,
         "jian-earthquake-report",
         "地震信息",
-        "北京市地震局"
+        "北京市地震局",
+        Some(8 * 3600)
     ),
     source!(
         "jian.ningxia",
@@ -219,7 +267,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeReport,
         "jian-earthquake-report",
         "地震信息",
-        "宁夏地震局"
+        "宁夏地震局",
+        Some(8 * 3600)
     ),
     source!(
         "jian.cwa",
@@ -228,7 +277,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeReport,
         "jian-earthquake-report",
         "地震信息",
-        "台湾中央气象署速报"
+        "台湾中央气象署速报",
+        Some(8 * 3600)
     ),
     source!(
         "jian.jma",
@@ -237,7 +287,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeReport,
         "jian-earthquake-report",
         "地震信息",
-        "日本气象厅地震情报"
+        "日本气象厅地震情报",
+        Some(8 * 3600)
     ),
     source!(
         "jian.hko",
@@ -246,7 +297,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeReport,
         "jian-earthquake-report",
         "地震信息",
-        "香港天文台"
+        "香港天文台",
+        Some(8 * 3600)
     ),
     source!(
         "jian.kma",
@@ -255,7 +307,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeReport,
         "jian-earthquake-report",
         "地震信息",
-        "韩国气象厅报告"
+        "韩国气象厅报告",
+        Some(8 * 3600)
     ),
     source!(
         "jian.tmd",
@@ -264,7 +317,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeReport,
         "jian-earthquake-report",
         "地震信息",
-        "泰国气象局 (TMD)"
+        "泰国气象局 (TMD)",
+        Some(8 * 3600)
     ),
     source!(
         "jian.mmd",
@@ -273,7 +327,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeReport,
         "jian-earthquake-report",
         "地震信息",
-        "马来西亚气象局 (MMD)"
+        "马来西亚气象局 (MMD)",
+        Some(8 * 3600)
     ),
     source!(
         "jian.bmkg",
@@ -282,7 +337,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeReport,
         "jian-earthquake-report",
         "地震信息",
-        "印尼气象局 (BMKG)"
+        "印尼气象局 (BMKG)",
+        Some(8 * 3600)
     ),
     source!(
         "jian.geonet",
@@ -291,7 +347,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeReport,
         "jian-earthquake-report",
         "地震信息",
-        "新西兰 GeoNet"
+        "新西兰 GeoNet",
+        Some(8 * 3600)
     ),
     source!(
         "jian.usgs",
@@ -300,7 +357,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeReport,
         "jian-earthquake-report",
         "地震信息",
-        "USGS"
+        "USGS",
+        Some(8 * 3600)
     ),
     source!(
         "jian.emsc",
@@ -309,7 +367,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeReport,
         "jian-earthquake-report",
         "地震信息",
-        "EMSC"
+        "EMSC",
+        Some(8 * 3600)
     ),
     source!(
         "jian.gfz",
@@ -318,7 +377,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeReport,
         "jian-earthquake-report",
         "地震信息",
-        "GFZ"
+        "GFZ",
+        Some(8 * 3600)
     ),
     source!(
         "jian.bcsf",
@@ -327,7 +387,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeReport,
         "jian-earthquake-report",
         "地震信息",
-        "BCSF"
+        "BCSF",
+        Some(8 * 3600)
     ),
     source!(
         "jian.ingv",
@@ -336,7 +397,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeReport,
         "jian-earthquake-report",
         "地震信息",
-        "意大利 INGV"
+        "意大利 INGV",
+        Some(8 * 3600)
     ),
     source!(
         "jian.usp",
@@ -345,7 +407,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeReport,
         "jian-earthquake-report",
         "地震信息",
-        "USP"
+        "USP",
+        Some(8 * 3600)
     ),
     source!(
         "jian.afad",
@@ -354,7 +417,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeReport,
         "jian-earthquake-report",
         "地震信息",
-        "土耳其 AFAD"
+        "土耳其 AFAD",
+        Some(8 * 3600)
     ),
     source!(
         "jian.ga",
@@ -363,7 +427,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeReport,
         "jian-earthquake-report",
         "地震信息",
-        "澳大利亚地质局 (GA)"
+        "澳大利亚地质局 (GA)",
+        Some(8 * 3600)
     ),
     // --- Jian Project 气象预警 / 海啸 / 台风 ---
     source!(
@@ -373,7 +438,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         WeatherWarning,
         "jian-weather-warning",
         "气象预警",
-        "中国气象局气象预警"
+        "中国气象局气象预警",
+        Some(8 * 3600)
     ),
     source!(
         "jian.nmefc-tsunami",
@@ -382,7 +448,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         Tsunami,
         "jian-tsunami",
         "海啸",
-        "自然资源部海啸预警中心"
+        "自然资源部海啸预警中心",
+        Some(8 * 3600)
     ),
     source!(
         "jian.cwa-tsunami",
@@ -391,7 +458,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         Tsunami,
         "jian-tsunami",
         "海啸",
-        "台湾中央气象署海啸"
+        "台湾中央气象署海啸",
+        Some(8 * 3600)
     ),
     source!(
         "jian.jma-tsunami",
@@ -400,7 +468,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         Tsunami,
         "jian-tsunami",
         "海啸",
-        "日本气象厅津波警报"
+        "日本气象厅津波警报",
+        Some(8 * 3600)
     ),
     source!(
         "jian.usgs-tsunami",
@@ -409,7 +478,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         Tsunami,
         "jian-tsunami",
         "海啸",
-        "NOAA/USGS 海啸预警"
+        "NOAA/USGS 海啸预警",
+        Some(8 * 3600)
     ),
     source!(
         "jian.typhoon",
@@ -418,7 +488,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         Typhoon,
         "jian-typhoon",
         "台风",
-        "西太平洋及南海活跃台风"
+        "西太平洋及南海活跃台风",
+        Some(8 * 3600)
     ),
     // --- FAN Studio 历史兼容来源（上游已停运，不展示于前端选项） ---
     source!(
@@ -429,7 +500,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeWarning,
         "fanstudio-earthquake-warning",
         "FAN Studio 地震预警",
-        "中国地震预警网"
+        "中国地震预警网",
+        Some(8 * 3600)
     ),
     source!(
         legacy
@@ -439,7 +511,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeWarning,
         "fanstudio-earthquake-warning",
         "FAN Studio 地震预警",
-        "中国地震预警网省级网"
+        "中国地震预警网省级网",
+        Some(8 * 3600)
     ),
     source!(
         legacy
@@ -449,7 +522,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeWarning,
         "fanstudio-earthquake-warning",
         "FAN Studio 地震预警",
-        "台湾气象署预警"
+        "台湾气象署预警",
+        Some(8 * 3600)
     ),
     source!(
         legacy
@@ -459,7 +533,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeWarning,
         "fanstudio-earthquake-warning",
         "FAN Studio 地震预警",
-        "日本气象厅预警"
+        "日本气象厅预警",
+        Some(9 * 3600)
     ),
     source!(
         legacy
@@ -469,7 +544,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeWarning,
         "fanstudio-earthquake-warning",
         "FAN Studio 地震预警",
-        "ShakeAlert"
+        "ShakeAlert",
+        None
     ),
     source!(
         legacy
@@ -479,7 +555,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeWarning,
         "fanstudio-earthquake-warning",
         "FAN Studio 地震预警",
-        "韩国气象厅预警"
+        "韩国气象厅预警",
+        Some(9 * 3600)
     ),
     source!(
         legacy
@@ -489,7 +566,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeReport,
         "fanstudio-earthquake-report",
         "地震信息",
-        "中国地震台网测定"
+        "中国地震台网测定",
+        Some(8 * 3600)
     ),
     source!(
         legacy
@@ -499,7 +577,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeReport,
         "fanstudio-earthquake-report",
         "地震信息",
-        "宁夏地震局"
+        "宁夏地震局",
+        Some(8 * 3600)
     ),
     source!(
         legacy
@@ -509,7 +588,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeReport,
         "fanstudio-earthquake-report",
         "地震信息",
-        "广西地震局"
+        "广西地震局",
+        Some(8 * 3600)
     ),
     source!(
         legacy
@@ -519,7 +599,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeReport,
         "fanstudio-earthquake-report",
         "地震信息",
-        "山西地震局"
+        "山西地震局",
+        Some(8 * 3600)
     ),
     source!(
         legacy
@@ -529,7 +610,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeReport,
         "fanstudio-earthquake-report",
         "地震信息",
-        "北京地震局"
+        "北京地震局",
+        Some(8 * 3600)
     ),
     source!(
         legacy
@@ -539,7 +621,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeReport,
         "fanstudio-earthquake-report",
         "地震信息",
-        "云南地震局"
+        "云南地震局",
+        Some(8 * 3600)
     ),
     source!(
         legacy
@@ -549,7 +632,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeReport,
         "fanstudio-earthquake-report",
         "地震信息",
-        "台湾气象署报告"
+        "台湾气象署报告",
+        Some(8 * 3600)
     ),
     source!(
         legacy
@@ -559,7 +643,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeReport,
         "fanstudio-earthquake-report",
         "地震信息",
-        "香港天文台"
+        "香港天文台",
+        Some(8 * 3600)
     ),
     source!(
         legacy
@@ -569,7 +654,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeReport,
         "fanstudio-earthquake-report",
         "地震信息",
-        "USGS"
+        "USGS",
+        None
     ),
     source!(
         legacy
@@ -579,7 +665,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeReport,
         "fanstudio-earthquake-report",
         "地震信息",
-        "EMSC"
+        "EMSC",
+        None
     ),
     source!(
         legacy
@@ -589,7 +676,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeReport,
         "fanstudio-earthquake-report",
         "地震信息",
-        "BCSF"
+        "BCSF",
+        None
     ),
     source!(
         legacy
@@ -599,7 +687,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeReport,
         "fanstudio-earthquake-report",
         "地震信息",
-        "GFZ"
+        "GFZ",
+        None
     ),
     source!(
         legacy
@@ -609,7 +698,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeReport,
         "fanstudio-earthquake-report",
         "地震信息",
-        "USP"
+        "USP",
+        None
     ),
     source!(
         legacy
@@ -619,7 +709,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeReport,
         "fanstudio-earthquake-report",
         "地震信息",
-        "韩国气象厅报告"
+        "韩国气象厅报告",
+        Some(9 * 3600)
     ),
     source!(
         legacy
@@ -629,7 +720,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeReport,
         "fanstudio-earthquake-report",
         "地震信息",
-        "FSSN"
+        "FSSN",
+        None
     ),
     source!(
         legacy
@@ -639,7 +731,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         EarthquakeReport,
         "fanstudio-earthquake-report",
         "地震信息",
-        "FSSN CMT"
+        "FSSN CMT",
+        None
     ),
     source!(
         legacy
@@ -649,7 +742,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         WeatherWarning,
         "fanstudio-weather-warning",
         "气象预警",
-        "中国气象局气象预警"
+        "中国气象局气象预警",
+        Some(8 * 3600)
     ),
     source!(
         legacy
@@ -659,7 +753,8 @@ pub const SOURCES: &[SourceDefinition] = &[
         Tsunami,
         "fanstudio-tsunami",
         "海啸",
-        "自然资源部海啸预警中心"
+        "自然资源部海啸预警中心",
+        Some(8 * 3600)
     ),
     source!(
         legacy
@@ -669,17 +764,18 @@ pub const SOURCES: &[SourceDefinition] = &[
         Typhoon,
         "fanstudio-typhoon",
         "台风",
-        "中国气象局活跃台风"
+        "中国气象局活跃台风",
+        Some(8 * 3600)
     ),
 ];
 
-/// 按全局唯一来源 ID 查找定义（包含历史兼容来源）
-pub fn find(id: &str) -> Option<&'static SourceDefinition> {
+/// 按全局唯一来源 ID 查找定义（包含已停运的历史来源）
+pub(crate) fn find(id: &str) -> Option<&'static SourceDefinition> {
     SOURCES.iter().find(|source| source.id == id)
 }
 
 /// 按渠道与上游源键查找定义
-pub fn find_provider(
+pub(crate) fn find_provider(
     channel: ProviderChannel,
     provider_key: &str,
 ) -> Option<&'static SourceDefinition> {
@@ -689,8 +785,8 @@ pub fn find_provider(
 }
 
 /// 将已停运的旧 FAN Studio 来源 ID 映射到等价的 Jian Project 来源 ID，
-/// 用于保障存量白名单订阅在切换至 Jian Project 后仍能持续收到推送
-pub fn legacy_equivalent(legacy_id: &str) -> Option<&'static str> {
+/// 用于保障存量白名单订阅在切换至 Jian Project 后仍能持续命中推送
+pub(crate) fn legacy_equivalent(legacy_id: &str) -> Option<&'static str> {
     match legacy_id {
         "fanstudio.cea" => Some("jian.cea"),
         "fanstudio.cea-pr" => Some("jian.cea-pr"),
@@ -719,7 +815,7 @@ pub fn legacy_equivalent(legacy_id: &str) -> Option<&'static str> {
 }
 
 /// 返回前端订阅界面展示的活跃灾种与来源分组（过滤已停运的历史来源）
-pub fn category_options() -> Vec<CategoryOption> {
+pub(crate) fn category_options() -> Vec<CategoryOption> {
     DisasterCategory::ALL
         .into_iter()
         .map(|category| {
@@ -780,6 +876,15 @@ mod tests {
                 group_metadata.entry(source.group_id).or_insert(metadata),
                 &metadata
             );
+            assert_eq!(
+                default_utc_offset_seconds(source.id),
+                source.default_utc_offset_seconds
+            );
+            assert!(
+                source
+                    .default_utc_offset_seconds
+                    .is_none_or(|offset| matches!(offset, 28_800 | 32_400))
+            );
         }
         let active_count = SOURCES.iter().filter(|source| !source.legacy).count();
         assert_eq!(
@@ -796,6 +901,27 @@ mod tests {
                 .all(|category| !category.source_groups.is_empty()),
             "every disaster category must expose at least one active source"
         );
+    }
+
+    #[test]
+    fn source_time_contracts_are_declared_in_the_registry() {
+        assert_eq!(default_utc_offset_seconds("wolfx.jma_eew"), Some(32_400));
+        assert_eq!(
+            default_utc_offset_seconds("fanstudio.weatheralarm"),
+            Some(28_800)
+        );
+        assert_eq!(default_utc_offset_seconds("fanstudio.usgs"), None);
+        assert_eq!(
+            default_utc_offset_seconds("fanstudio.tsunami"),
+            Some(28_800)
+        );
+        assert_eq!(
+            default_utc_offset_seconds("fanstudio.typhoon"),
+            Some(28_800)
+        );
+        assert_eq!(default_utc_offset_seconds("jian.cenc"), Some(28_800));
+        assert_eq!(default_utc_offset_seconds("jian.weather"), Some(28_800));
+        assert_eq!(default_utc_offset_seconds("jian.typhoon"), Some(28_800));
     }
 
     #[test]

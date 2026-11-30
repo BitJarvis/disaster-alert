@@ -6,7 +6,10 @@ use super::jian_protocol::{
     parse_jian_typhoons, parse_jian_update_value,
 };
 use crate::config::{Config, JianServerPreference};
-use crate::services::{DisasterDispatcher, RuntimeStatus};
+use crate::models::ProviderChannel;
+use crate::providers::ProviderCursor;
+use crate::runtime::{EventRuntime, RuntimeStatus};
+use crate::source_registry::SOURCES;
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
@@ -94,9 +97,9 @@ enum ConnectOutcome {
 /// - 支持登录密钥兑换、长期 Token 持久化、短期访问令牌按主机自动刷新与到期前预刷新
 /// - 并发执行 `/get/typhoon.json` 活跃台风轮询（同样支持主备回退）
 #[derive(Clone)]
-pub struct JianSource {
+pub(crate) struct JianSource {
     enabled: bool,
-    dispatcher: DisasterDispatcher,
+    event_runtime: EventRuntime,
     primary: JianEndpoint,
     backup: Option<JianEndpoint>,
     preference: JianServerPreference,
@@ -110,16 +113,22 @@ pub struct JianSource {
 
 impl JianSource {
     /// 根据全局配置构建 Jian Project 数据源（包含鉴权管理器与台风 HTTP 客户端）
-    pub fn new(
+    pub(crate) fn new(
         config: &Config,
-        dispatcher: DisasterDispatcher,
+        event_runtime: EventRuntime,
         runtime_status: RuntimeStatus,
     ) -> Result<Self> {
         let auth = JianAuthManager::new(JianAuthConfig {
             primary_auth_url: config.jian_primary_auth_url.clone(),
             backup_auth_url: config.jian_backup_auth_url.clone(),
-            refresh_token: config.jian_refresh_token.clone(),
-            login_key: config.jian_login_key.clone(),
+            refresh_token: config
+                .jian_refresh_token
+                .as_ref()
+                .map(|secret| secret.expose().to_string()),
+            login_key: config
+                .jian_login_key
+                .as_ref()
+                .map(|secret| secret.expose().to_string()),
             token_store_path: config.jian_token_store_path.clone(),
         })?;
         let typhoon_client = reqwest::Client::builder()
@@ -147,7 +156,7 @@ impl JianSource {
 
         Ok(Self {
             enabled: config.jian_enabled,
-            dispatcher,
+            event_runtime,
             primary,
             backup,
             preference: config.jian_server_preference,
@@ -161,7 +170,7 @@ impl JianSource {
     }
 
     /// 运行 Jian Project 数据源（并发运行 `/all` WebSocket 主备守护循环与活跃台风 HTTP 轮询）
-    pub async fn run(&self, shutdown: watch::Receiver<bool>) -> Result<()> {
+    pub(crate) async fn run(&self, shutdown: watch::Receiver<bool>) -> Result<()> {
         if !self.enabled {
             tracing::info!(event = "jian.disabled", "jian.disabled");
             wait_for_shutdown(shutdown).await;
@@ -327,7 +336,12 @@ impl JianSource {
         shutdown: &mut watch::Receiver<bool>,
     ) -> ConnectOutcome {
         let auth_base = self.auth.auth_base_for_backup(endpoint.slot.is_backup());
-        let access_token = match self.auth.get_access_token(auth_base, force_refresh).await {
+        let token_result = tokio::select! {
+            biased;
+            _ = shutdown.changed() => return ConnectOutcome::Shutdown,
+            result = self.auth.get_access_token(auth_base, force_refresh) => result,
+        };
+        let access_token = match token_result {
             Ok(token) => token,
             Err(JianAuthError::NotConfigured) => return ConnectOutcome::NotConfigured,
             Err(JianAuthError::Terminal { code, message }) => {
@@ -398,7 +412,29 @@ impl JianSource {
         );
 
         let (mut write, mut read) = socket.split();
-        let mut source_md5 = HashMap::new();
+        let mut streams = SOURCES
+            .iter()
+            .filter(|source| source.channel == ProviderChannel::JianProject)
+            .map(|source| source.provider_key.to_string())
+            .collect::<Vec<_>>();
+        streams.sort_unstable();
+        streams.dedup();
+        let mut source_md5 = match self
+            .event_runtime
+            .provider_cursors(ProviderChannel::JianProject, streams)
+            .await
+        {
+            Ok(cursors) => cursors
+                .into_iter()
+                .map(|cursor| (cursor.stream().to_string(), cursor.value().to_string()))
+                .collect::<HashMap<_, _>>(),
+            Err(error) => {
+                return ConnectOutcome::FailoverOrRetry {
+                    healthy_before_disconnect: false,
+                    reason: format!("failed to recover Jian Project provider cursors: {error:#}"),
+                };
+            }
+        };
         let mut healthy_frame_seen = false;
         let refresh_sleep = tokio::time::sleep(access_token.next_refresh_delay(Instant::now()));
         tokio::pin!(refresh_sleep);
@@ -526,7 +562,13 @@ impl JianSource {
                         Some("pong") => {}
                         Some(kind) if kind.ends_with("list_response") => {}
                         Some("all") => {
-                            self.submit_snapshot(&envelope, &mut source_md5).await;
+                            if !self.submit_snapshot(&envelope, &mut source_md5).await {
+                                return ConnectOutcome::FailoverOrRetry {
+                                    healthy_before_disconnect: healthy_frame_seen,
+                                    reason: "Jian Project snapshot was not durably committed"
+                                        .to_string(),
+                                };
+                            }
                         }
                         Some(source) if jian_source_category(source).is_some() => {
                             if !is_new_update(source, &envelope, &source_md5) {
@@ -534,13 +576,51 @@ impl JianSource {
                             }
                             match parse_jian_update_value(&envelope) {
                                 Ok(events) => {
-                                    if !self.dispatcher.submit_nonblocking_batch(events).await {
+                                    let cursor = match update_cursor(source, &envelope) {
+                                        Ok(cursor) => cursor,
+                                        Err(error) => {
+                                            self.runtime_status.jian().record_parse_error();
+                                            tracing::warn!(
+                                                event = "jian.invalid_cursor",
+                                                source,
+                                                error = ?error,
+                                                "jian.invalid_cursor"
+                                            );
+                                            None
+                                        }
+                                    };
+                                    let accepted = match cursor {
+                                        Some(cursor) => {
+                                            self.event_runtime
+                                                .submit_provider_batch(
+                                                    ProviderChannel::JianProject,
+                                                    events,
+                                                    cursor,
+                                                )
+                                                .await
+                                        }
+                                        None => {
+                                            self.event_runtime
+                                                .submit_provider_snapshot_batch(
+                                                    ProviderChannel::JianProject,
+                                                    events,
+                                                    None,
+                                                )
+                                                .await
+                                        }
+                                    };
+                                    if !accepted {
                                         tracing::warn!(
                                             event = "jian.ingress_backpressure",
                                             source,
                                             "jian.ingress_backpressure"
                                         );
-                                        continue;
+                                        return ConnectOutcome::FailoverOrRetry {
+                                            healthy_before_disconnect: healthy_frame_seen,
+                                            reason: format!(
+                                                "Jian Project {source} update was not durably committed"
+                                            ),
+                                        };
                                     }
                                     commit_update_revision(source, &envelope, &mut source_md5);
                                 }
@@ -599,19 +679,47 @@ impl JianSource {
         &self,
         envelope: &serde_json::Value,
         source_md5: &mut HashMap<String, String>,
-    ) {
+    ) -> bool {
         for (source, parsed) in parse_jian_snapshot(envelope) {
             match parsed {
                 Ok(batch) => {
-                    let accepted = self.dispatcher.submit_snapshot_batch(batch.events).await;
-                    if accepted && let Some(md5) = batch.md5 {
-                        source_md5.insert(batch.source, md5);
-                    } else if !accepted {
+                    if !snapshot_is_new(&batch.source, batch.md5.as_deref(), source_md5) {
+                        continue;
+                    }
+                    let cursor = match batch.md5.as_deref() {
+                        Some(md5) => match ProviderCursor::new(&batch.source, md5) {
+                            Ok(cursor) => Some(cursor),
+                            Err(error) => {
+                                self.runtime_status.jian().record_parse_error();
+                                tracing::warn!(
+                                    event = "jian.invalid_cursor",
+                                    source,
+                                    error = ?error,
+                                    "jian.invalid_cursor"
+                                );
+                                None
+                            }
+                        },
+                        None => None,
+                    };
+                    let accepted = self
+                        .event_runtime
+                        .submit_provider_snapshot_batch(
+                            ProviderChannel::JianProject,
+                            batch.events,
+                            cursor,
+                        )
+                        .await;
+                    if !accepted {
                         tracing::warn!(
                             event = "jian.snapshot_backpressure",
                             source,
                             "jian.snapshot_backpressure"
                         );
+                        return false;
+                    }
+                    if let Some(md5) = batch.md5 {
+                        source_md5.insert(batch.source, md5);
                     }
                 }
                 Err(error) => {
@@ -625,6 +733,7 @@ impl JianSource {
                 }
             }
         }
+        true
     }
 
     /// 独立轮询 Jian Project 实时台风 GET 接口（`/get/typhoon.json`），支持主备回退与增量去重
@@ -633,13 +742,17 @@ impl JianSource {
             return;
         };
         let mut last_revisions = HashMap::<String, String>::new();
-        let mut is_initial = true;
 
         loop {
             if *shutdown.borrow() {
                 break;
             }
-            match self.fetch_typhoons_with_failover().await {
+            let fetch_result = tokio::select! {
+                biased;
+                _ = shutdown.changed() => break,
+                result = self.fetch_typhoons_with_failover() => result,
+            };
+            match fetch_result {
                 Ok(events) => {
                     let mut active_ids = HashMap::with_capacity(events.len());
                     let mut changed = Vec::new();
@@ -653,14 +766,16 @@ impl JianSource {
                         }
                     }
                     if !changed.is_empty() {
-                        let accepted = if is_initial {
-                            self.dispatcher.submit_snapshot_batch(changed).await
-                        } else {
-                            self.dispatcher.submit_nonblocking_batch(changed).await
-                        };
+                        let accepted = self
+                            .event_runtime
+                            .submit_provider_snapshot_batch(
+                                ProviderChannel::JianProject,
+                                changed,
+                                None,
+                            )
+                            .await;
                         if accepted {
                             last_revisions = active_ids;
-                            is_initial = false;
                         } else {
                             tracing::warn!(
                                 event = "jian.typhoon.ingress_backpressure",
@@ -669,7 +784,6 @@ impl JianSource {
                         }
                     } else {
                         last_revisions = active_ids;
-                        is_initial = false;
                     }
                 }
                 Err(error) => {
@@ -867,6 +981,21 @@ fn classify_error_frame(frame: JianErrorFrame) -> ConnectOutcome {
     }
 }
 
+fn snapshot_is_new(source: &str, md5: Option<&str>, source_md5: &HashMap<String, String>) -> bool {
+    !md5.is_some_and(|md5| source_md5.get(source).is_some_and(|current| current == md5))
+}
+
+fn update_cursor(source: &str, envelope: &serde_json::Value) -> Result<Option<ProviderCursor>> {
+    let Some(md5) = envelope
+        .get("md5")
+        .and_then(serde_json::Value::as_str)
+        .filter(|md5| !md5.is_empty())
+    else {
+        return Ok(None);
+    };
+    ProviderCursor::new(source, md5).map(Some)
+}
+
 fn is_new_update(
     source: &str,
     envelope: &serde_json::Value,
@@ -1034,8 +1163,10 @@ mod tests {
 
     #[tokio::test]
     async fn fails_over_to_backup_auth_and_websocket_with_header_token() -> anyhow::Result<()> {
-        use crate::db::Database;
-        use crate::services::{BarkNotifier, BarkPushConfig, EventAggregator};
+        use crate::config::SecretString;
+        use crate::delivery::{BarkNotifier, BarkPushConfig, NotificationLinkService};
+        use crate::runtime::DurableBacklogSnapshot;
+        use crate::storage::Storage;
         use axum::{Router, http::HeaderMap, routing::post};
         use std::sync::{
             Arc,
@@ -1126,14 +1257,12 @@ mod tests {
         });
 
         // 4. 构造隔离的测试配置与 JianSource，验证主服不可达时自动切备服
-        let temp_dir = std::env::temp_dir().join(format!(
-            "disaster-alert-jian-failover-test-{}",
-            std::process::id()
-        ));
-        let db_path = temp_dir.join("db");
-        let db = Database::open(&db_path)?;
+        let temp_dir = tempfile::tempdir()?;
+        let db_path = temp_dir.path().join("fjall");
+        let storage = Storage::open(&db_path)?;
         let runtime_status = RuntimeStatus::default();
         let config = Config {
+            instance_terms_accepted: true,
             server_host: "127.0.0.1".to_string(),
             server_port: 30010,
             shutdown_timeout_seconds: 5,
@@ -1145,18 +1274,22 @@ mod tests {
             bark_group: "灾害预警".to_string(),
             bark_call: false,
             bark_icon_url: None,
-            wolfx_websocket_url: "wss://ws-api.wolfx.jp/all_eew".to_string(),
+            alert_detail_base_url: "https://alerts.example.test".to_string(),
+            alert_signing_key: SecretString::new("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+            incident_retention_days: 180,
+            delivery_ledger_retention_days: 180,
+            operation_retention_days: 7,
+            notification_context_retention_days: 365,
             fanstudio_enabled: false,
-            fanstudio_websocket_url: "wss://ws.fanstudio.tech/all".to_string(),
             jian_enabled: true,
             jian_primary_websocket_url: format!("ws://127.0.0.1:{dead_primary_port}/all"),
             jian_backup_websocket_url: Some(format!("ws://{ws_addr}/all")),
             jian_server_preference: JianServerPreference::Auto,
             jian_primary_auth_url: format!("http://127.0.0.1:{dead_primary_port}"),
             jian_backup_auth_url: format!("http://{auth_addr}"),
-            jian_refresh_token: Some("rt_failover_test".to_string()),
+            jian_refresh_token: Some(SecretString::new("rt_failover_test")),
             jian_login_key: None,
-            jian_token_store_path: temp_dir.join("token.json"),
+            jian_token_store_path: temp_dir.path().join("token.json"),
             jian_typhoon_poll_seconds: 0,
             reconnect_min_seconds: 1,
             reconnect_max_seconds: 5,
@@ -1167,7 +1300,6 @@ mod tests {
             p_wave_km_s: 6.0,
             s_wave_km_s: 3.5,
             stale_origin_seconds: 600,
-            dedup_keep_minutes: 120,
             max_concurrent_notifications: 10,
             http_pool_size: 10,
             reverse_geocoding_enabled: false,
@@ -1177,29 +1309,17 @@ mod tests {
             config.bark_url_allowlist.clone(),
             config.http_pool_size,
             config.max_concurrent_notifications,
-            db.subscriptions(),
-            BarkPushConfig {
-                sound: None,
-                volume: 10,
-                group: "灾害预警".to_string(),
-                call: false,
-                icon_url: None,
-            },
+            BarkPushConfig::new(None, 10, "灾害预警".to_string(), false),
         )?;
-        let dispatcher = DisasterDispatcher::new(
-            db,
-            &config,
-            notifier,
-            EventAggregator::new(Duration::from_secs(60)),
-            runtime_status.clone(),
-        );
-        let jian = JianSource::new(&config, dispatcher, runtime_status.clone())?;
+        let links = NotificationLinkService::for_test(&storage);
+        let event_runtime = EventRuntime::for_test(storage.clone(), notifier, links)?;
+        let jian = JianSource::new(&config, event_runtime, runtime_status.clone())?;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let runner = tokio::spawn(async move { jian.run(shutdown_rx).await });
 
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
-            let snapshot = runtime_status.snapshot();
+            let snapshot = runtime_status.snapshot(DurableBacklogSnapshot::default());
             if snapshot.jian.connected
                 && snapshot.jian.active_server == Some("backup")
                 && snapshot.jian.messages >= 2
@@ -1209,7 +1329,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
-        let snapshot = runtime_status.snapshot();
+        let snapshot = runtime_status.snapshot(DurableBacklogSnapshot::default());
         anyhow::ensure!(
             snapshot.jian.connected,
             "expected JianSource to fail over and connect to backup"
@@ -1232,14 +1352,14 @@ mod tests {
 
         ws_server.abort();
         auth_server.abort();
-        let _removed = std::fs::remove_dir_all(&temp_dir);
         Ok(())
     }
 
     #[tokio::test]
     async fn typhoon_polling_fails_over_from_primary_to_backup() -> anyhow::Result<()> {
-        use crate::db::Database;
-        use crate::services::{BarkNotifier, BarkPushConfig, EventAggregator};
+        use crate::config::SecretString;
+        use crate::delivery::{BarkNotifier, BarkPushConfig, NotificationLinkService};
+        use crate::storage::Storage;
         use axum::{Router, routing::get};
 
         let dead_primary_port = {
@@ -1266,14 +1386,12 @@ mod tests {
             let _result = axum::serve(http_listener, app).await;
         });
 
-        let temp_dir = std::env::temp_dir().join(format!(
-            "disaster-alert-jian-typhoon-test-{}",
-            std::process::id()
-        ));
-        let db_path = temp_dir.join("db");
-        let db = Database::open(&db_path)?;
+        let temp_dir = tempfile::tempdir()?;
+        let db_path = temp_dir.path().join("fjall");
+        let storage = Storage::open(&db_path)?;
         let runtime_status = RuntimeStatus::default();
         let config = Config {
+            instance_terms_accepted: true,
             server_host: "127.0.0.1".to_string(),
             server_port: 30010,
             shutdown_timeout_seconds: 5,
@@ -1285,9 +1403,13 @@ mod tests {
             bark_group: "灾害预警".to_string(),
             bark_call: false,
             bark_icon_url: None,
-            wolfx_websocket_url: "wss://ws-api.wolfx.jp/all_eew".to_string(),
+            alert_detail_base_url: "https://alerts.example.test".to_string(),
+            alert_signing_key: SecretString::new("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+            incident_retention_days: 180,
+            delivery_ledger_retention_days: 180,
+            operation_retention_days: 7,
+            notification_context_retention_days: 365,
             fanstudio_enabled: false,
-            fanstudio_websocket_url: "wss://ws.fanstudio.tech/all".to_string(),
             jian_enabled: true,
             jian_primary_websocket_url: format!("ws://127.0.0.1:{dead_primary_port}/all"),
             jian_backup_websocket_url: Some(format!("ws://{http_addr}/all")),
@@ -1296,7 +1418,7 @@ mod tests {
             jian_backup_auth_url: "http://127.0.0.1:1".to_string(),
             jian_refresh_token: None,
             jian_login_key: None,
-            jian_token_store_path: temp_dir.join("token.json"),
+            jian_token_store_path: temp_dir.path().join("token.json"),
             jian_typhoon_poll_seconds: 10,
             reconnect_min_seconds: 1,
             reconnect_max_seconds: 5,
@@ -1307,7 +1429,6 @@ mod tests {
             p_wave_km_s: 6.0,
             s_wave_km_s: 3.5,
             stale_origin_seconds: 600,
-            dedup_keep_minutes: 120,
             max_concurrent_notifications: 10,
             http_pool_size: 10,
             reverse_geocoding_enabled: false,
@@ -1317,23 +1438,11 @@ mod tests {
             config.bark_url_allowlist.clone(),
             config.http_pool_size,
             config.max_concurrent_notifications,
-            db.subscriptions(),
-            BarkPushConfig {
-                sound: None,
-                volume: 10,
-                group: "灾害预警".to_string(),
-                call: false,
-                icon_url: None,
-            },
+            BarkPushConfig::new(None, 10, "灾害预警".to_string(), false),
         )?;
-        let dispatcher = DisasterDispatcher::new(
-            db,
-            &config,
-            notifier,
-            EventAggregator::new(Duration::from_secs(60)),
-            runtime_status.clone(),
-        );
-        let jian = JianSource::new(&config, dispatcher, runtime_status)?;
+        let links = NotificationLinkService::for_test(&storage);
+        let event_runtime = EventRuntime::for_test(storage, notifier, links)?;
+        let jian = JianSource::new(&config, event_runtime, runtime_status)?;
         let events = jian.fetch_typhoons_with_failover().await?;
         anyhow::ensure!(events.len() == 1);
         anyhow::ensure!(events[0].source == "jian.typhoon");
@@ -1341,7 +1450,6 @@ mod tests {
         anyhow::ensure!(events[0].radius_km == Some(350.0));
 
         http_server.abort();
-        let _removed = std::fs::remove_dir_all(&temp_dir);
         Ok(())
     }
 }
