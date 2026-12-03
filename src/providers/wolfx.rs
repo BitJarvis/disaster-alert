@@ -156,9 +156,9 @@ impl WolfxSource {
                     if source_registry::find_provider(ProviderChannel::Wolfx, provider_key)
                         .is_none()
                     {
-                        // Wolfx 会定期推送 jma_tsunami 等非地震预警状态包（JMA 海啸已由 Jian Project 覆盖），
-                        // 对已知未接入类型降级为 DEBUG 避免每分钟刷屏 WARN
-                        if matches!(provider_key, "jma_tsunami") {
+                        // Wolfx 会定期推送 jma_tsunami / cwa_eew 等未接入类型（均已由 Jian Project 覆盖），
+                        // 对已知未接入类型降级为 DEBUG 避免刷屏 WARN
+                        if matches!(provider_key, "jma_tsunami" | "cwa_eew") {
                             tracing::debug!(
                                 event = "wolfx.ignored_source",
                                 provider_key,

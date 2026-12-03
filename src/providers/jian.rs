@@ -38,6 +38,8 @@ const AUTH_REJECTION_COOLDOWN: Duration = Duration::from_secs(600);
 const CONN_LIMIT_BACKOFF: Duration = Duration::from_secs(30);
 /// IP 被临时封禁后的长冷却时长
 const IP_BAN_COOLDOWN: Duration = Duration::from_secs(900);
+/// 备鉴权站返回 4201/4202 等终态拒绝时的备服冷却时长（期间跳过备服、优先维持主服重连，避免反复撞备服）
+const BACKUP_AUTH_COOLDOWN: Duration = Duration::from_secs(30 * 60);
 
 /// Jian Project 主/备节点槽位
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,8 +81,14 @@ enum ConnectOutcome {
     Shutdown,
     /// 未配置任何有效凭证，静默等待关停（避免无鉴权循环导致 IP 封禁）
     NotConfigured,
-    /// 不可恢复的账号或长期令牌错误，停止重试等待人工更新配置
+    /// 主鉴权站返回的不可恢复账号或长期令牌错误，停止重试等待人工更新配置
     TerminalStop { code: Option<u32>, message: String },
+    /// 备鉴权站拒绝长期令牌（例如主备鉴权库不同步），不删盘不停机，立即冷却备服并回切主服
+    BackupAuthRejected {
+        code: Option<u32>,
+        auth_base: String,
+        message: String,
+    },
     /// 建链或读取失败，可立即切换对端节点；若整轮全部失败则按指数退避重试
     FailoverOrRetry {
         healthy_before_disconnect: bool,
@@ -196,12 +204,18 @@ impl JianSource {
         };
         let mut force_refresh = false;
         let mut consecutive_auth_rejections: u32 = 0;
+        let mut backup_auth_cooldown_until: Option<Instant> = None;
 
         loop {
             if *shutdown.borrow() {
                 break;
             }
-            let candidates = plan_round_slots(active_slot, self.preference, self.backup.is_some());
+            let backup_available = self.backup.is_some()
+                && backup_auth_cooldown_until.is_none_or(|until| Instant::now() >= until);
+            if !backup_available && active_slot == ServerSlot::Backup {
+                active_slot = ServerSlot::Primary;
+            }
+            let candidates = plan_round_slots(active_slot, self.preference, backup_available);
             let mut round_sleep = delay;
             let mut round_had_healthy_session = false;
             let mut should_double_delay = true;
@@ -231,12 +245,35 @@ impl JianSource {
                     ConnectOutcome::TerminalStop { code, message } => {
                         tracing::error!(
                             event = "jian.auth.terminal_stopped",
+                            server = slot.as_str(),
+                            auth_base = %self.auth.auth_base_for_backup(slot.is_backup()),
                             code = ?code,
                             error = %message,
                             "Jian Project 鉴权凭证已失效或受限，已停止自动重连以防触发 IP 封禁，请更新 JIAN_REFRESH_TOKEN / JIAN_LOGIN_KEY 后重启服务"
                         );
                         wait_for_shutdown(shutdown).await;
                         return;
+                    }
+                    ConnectOutcome::BackupAuthRejected {
+                        code,
+                        auth_base,
+                        message,
+                    } => {
+                        self.runtime_status.jian().record_reconnect();
+                        backup_auth_cooldown_until = Some(Instant::now() + BACKUP_AUTH_COOLDOWN);
+                        active_slot = ServerSlot::Primary;
+                        force_refresh = false;
+                        let has_more_candidates = attempt_index + 1 < candidates.len();
+                        tracing::warn!(
+                            event = "jian.auth.backup_rejected",
+                            server = slot.as_str(),
+                            auth_base = %auth_base,
+                            code = ?code,
+                            cooldown_seconds = BACKUP_AUTH_COOLDOWN.as_secs(),
+                            will_failover = has_more_candidates,
+                            error = %message,
+                            "Jian Project 备服鉴权拒绝长期 Token，已保留本地持久化凭证并冷却备服、回切主服重试"
+                        );
                     }
                     ConnectOutcome::AccessTokenRejected { code, reason } => {
                         self.auth.invalidate_access_token().await;
@@ -290,9 +327,7 @@ impl JianSource {
                             round_sleep = self.reconnect_min;
                             should_double_delay = false;
                             // 在自动模式下，原活跃节点异常断开时优先切往对端节点，尽快恢复订阅流
-                            if self.preference == JianServerPreference::Auto
-                                && self.backup.is_some()
-                            {
+                            if self.preference == JianServerPreference::Auto && backup_available {
                                 active_slot = slot.other();
                             }
                             tracing::warn!(
@@ -313,7 +348,7 @@ impl JianSource {
                             error = %reason,
                             "jian.websocket.error"
                         );
-                        if self.preference == JianServerPreference::Auto && self.backup.is_some() {
+                        if self.preference == JianServerPreference::Auto && backup_available {
                             active_slot = slot.other();
                         }
                     }
@@ -347,6 +382,17 @@ impl JianSource {
             Err(JianAuthError::NotConfigured) => return ConnectOutcome::NotConfigured,
             Err(JianAuthError::Terminal { code, message }) => {
                 return ConnectOutcome::TerminalStop { code, message };
+            }
+            Err(JianAuthError::BackupRejected {
+                code,
+                auth_base,
+                message,
+            }) => {
+                return ConnectOutcome::BackupAuthRejected {
+                    code,
+                    auth_base,
+                    message,
+                };
             }
             Err(JianAuthError::Transient(message)) => {
                 return ConnectOutcome::FailoverOrRetry {
@@ -459,6 +505,17 @@ impl JianSource {
                             refresh_sleep
                                 .as_mut()
                                 .reset(tokio::time::Instant::now() + next_delay);
+                        }
+                        Err(JianAuthError::BackupRejected {
+                            code,
+                            auth_base,
+                            message,
+                        }) => {
+                            return ConnectOutcome::BackupAuthRejected {
+                                code,
+                                auth_base,
+                                message,
+                            };
                         }
                         Err(JianAuthError::Terminal { code, message }) => {
                             tracing::error!(
@@ -1459,6 +1516,184 @@ mod tests {
         anyhow::ensure!(events[0].radius_km == Some(350.0));
 
         http_server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn backup_auth_4201_falls_back_to_primary_without_deleting_token() -> anyhow::Result<()> {
+        use crate::config::SecretString;
+        use crate::delivery::{BarkNotifier, BarkPushConfig, NotificationLinkService};
+        use crate::storage::Storage;
+        use axum::{Router, routing::post};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        async fn primary_refresh() -> axum::Json<serde_json::Value> {
+            axum::Json(serde_json::json!({
+                "ok": true,
+                "token": "rt_primary_persist",
+                "expires_after_min": 259200,
+                "max_connections": 3
+            }))
+        }
+
+        async fn primary_access() -> axum::Json<serde_json::Value> {
+            axum::Json(serde_json::json!({
+                "ok": true,
+                "token": "at_primary_ok",
+                "expires_after_sec": 3600,
+                "max_connections": 3
+            }))
+        }
+
+        async fn backup_access() -> axum::Json<serde_json::Value> {
+            axum::Json(serde_json::json!({
+                "ok": false,
+                "code": 4201,
+                "error": "invalid_refresh_token"
+            }))
+        }
+
+        let primary_auth_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let primary_auth_addr = primary_auth_listener.local_addr()?;
+        let primary_auth_server = tokio::spawn(async move {
+            let app = Router::new()
+                .route("/api/refresh", post(primary_refresh))
+                .route("/api/access", post(primary_access));
+            let _result = axum::serve(primary_auth_listener, app).await;
+        });
+
+        let backup_auth_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let backup_auth_addr = backup_auth_listener.local_addr()?;
+        let backup_auth_server = tokio::spawn(async move {
+            let app = Router::new().route("/api/access", post(backup_access));
+            let _result = axum::serve(backup_auth_listener, app).await;
+        });
+
+        let ws_accept_count = Arc::new(AtomicUsize::new(0));
+        let ws_accept_count_task = Arc::clone(&ws_accept_count);
+        let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let ws_addr = ws_listener.local_addr()?;
+        let ws_server = tokio::spawn(async move {
+            while let Ok((stream, _peer)) = ws_listener.accept().await {
+                let count = ws_accept_count_task.fetch_add(1, Ordering::SeqCst) + 1;
+                tokio::spawn(async move {
+                    if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                        if count == 1 {
+                            // 首次连上主服后发送一帧心跳再主动断开，触发切备服
+                            let _sent = ws
+                                .send(Message::Text(
+                                    r#"{"type":"heartbeat","ver":"2.0.0","id":"hb1","timestamp":1787116950000}"#.into(),
+                                ))
+                                .await;
+                            tokio::time::sleep(Duration::from_millis(80)).await;
+                            let _closed = ws.close(None).await;
+                        } else {
+                            let _sent = ws
+                                .send(Message::Text(
+                                    r#"{"type":"all","source：cenc":{"Data":{"id":"c1","originTime":1787116941000,"latitude":37.84,"longitude":95.62,"depth":10.0,"magnitude":3.7,"placeName":"青海海西州"},"md5":"m1"}}"#.into(),
+                                ))
+                                .await;
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let dead_backup_ws_port = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            listener.local_addr()?.port()
+        };
+        let temp_dir = tempfile::tempdir()?;
+        let db_path = temp_dir.path().join("fjall");
+        let token_path = temp_dir.path().join("token.json");
+        let storage = Storage::open(&db_path)?;
+        let runtime_status = RuntimeStatus::default();
+        let config = Config {
+            instance_terms_accepted: true,
+            server_host: "127.0.0.1".to_string(),
+            server_port: 30010,
+            shutdown_timeout_seconds: 5,
+            allowed_origins: Vec::new(),
+            db_path: db_path.to_string_lossy().into_owned(),
+            bark_url_allowlist: vec!["https://api.day.app".to_string()],
+            bark_sound: None,
+            bark_volume: 10,
+            bark_group: "灾害预警".to_string(),
+            bark_call: false,
+            bark_icon_url: None,
+            bark_timeout_seconds: 8,
+            bark_auto_prune_invalid_after: 0,
+            alert_detail_base_url: "https://alerts.example.test".to_string(),
+            alert_signing_key: SecretString::new("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+            incident_retention_days: 180,
+            delivery_ledger_retention_days: 180,
+            operation_retention_days: 7,
+            notification_context_retention_days: 365,
+            fanstudio_enabled: false,
+            huania_enabled: true,
+            huania_poll_seconds: 1,
+            jian_enabled: true,
+            jian_primary_websocket_url: format!("ws://{ws_addr}/all"),
+            jian_backup_websocket_url: Some(format!("ws://127.0.0.1:{dead_backup_ws_port}/all")),
+            jian_server_preference: JianServerPreference::Auto,
+            jian_primary_auth_url: format!("http://{primary_auth_addr}"),
+            jian_backup_auth_url: format!("http://{backup_auth_addr}"),
+            jian_refresh_token: None,
+            jian_login_key: Some(SecretString::new("lk_primary_once")),
+            jian_token_store_path: token_path.clone(),
+            jian_typhoon_poll_seconds: 0,
+            reconnect_min_seconds: 1,
+            reconnect_max_seconds: 5,
+            push_updates: false,
+            update_min_report_gap: 1,
+            ignore_training: true,
+            ignore_cancel: false,
+            p_wave_km_s: 6.0,
+            s_wave_km_s: 3.5,
+            stale_origin_seconds: 600,
+            max_concurrent_notifications: 10,
+            http_pool_size: 10,
+            reverse_geocoding_enabled: false,
+            reverse_geocoding_url: "https://nominatim.openstreetmap.org/reverse".to_string(),
+        };
+        let notifier = BarkNotifier::new(
+            config.bark_url_allowlist.clone(),
+            config.http_pool_size,
+            config.max_concurrent_notifications,
+            BarkPushConfig::new(None, 10, "灾害预警".to_string(), false),
+        )?;
+        let links = NotificationLinkService::for_test(&storage);
+        let event_runtime = EventRuntime::for_test(storage, notifier, links)?;
+        let jian = JianSource::new(&config, event_runtime, runtime_status.clone())?;
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let run_handle = tokio::spawn(async move { jian.run(shutdown_rx).await });
+
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            if ws_accept_count.load(Ordering::SeqCst) >= 2
+                && runtime_status.snapshot(Default::default()).jian.connected
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        anyhow::ensure!(ws_accept_count.load(Ordering::SeqCst) >= 2);
+        anyhow::ensure!(token_path.exists());
+        let snapshot = runtime_status.snapshot(Default::default());
+        anyhow::ensure!(snapshot.jian.connected);
+        anyhow::ensure!(snapshot.jian.active_server == Some("primary"));
+
+        let _sent = shutdown_tx.send(true);
+        let _joined = run_handle.await?;
+        primary_auth_server.abort();
+        backup_auth_server.abort();
+        ws_server.abort();
         Ok(())
     }
 }

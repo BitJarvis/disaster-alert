@@ -80,8 +80,14 @@ impl JianAccessToken {
 pub enum JianAuthError {
     /// 未配置任何有效凭证（既无环境变量，本地也无持久化长期 Token）
     NotConfigured,
-    /// 不可通过自动重试恢复的凭证/账号错误（如 4002/4006/4101/4102/4201/4202）
+    /// 主鉴权站返回的不可自动恢复凭证/账号错误（如 4002/4006/4101/4102/4201/4202）
     Terminal { code: Option<u32>, message: String },
+    /// 备鉴权站拒绝长期 Token（常见于主备鉴权库不同步或独立）；不删除本地持久化凭证，立即回切主服并冷却备服
+    BackupRejected {
+        code: Option<u32>,
+        auth_base: String,
+        message: String,
+    },
     /// 临时性网络、5xx 或 4399 服务异常，允许切换对端节点或指数退避重试
     Transient(String),
 }
@@ -100,6 +106,22 @@ impl fmt::Display for JianAuthError {
                 code: None,
                 message,
             } => write!(formatter, "Jian Project 鉴权终止错误: {message}"),
+            Self::BackupRejected {
+                code: Some(code),
+                auth_base,
+                message,
+            } => write!(
+                formatter,
+                "Jian Project 备鉴权站 {auth_base} 拒绝长期 Token [{code}]: {message}"
+            ),
+            Self::BackupRejected {
+                code: None,
+                auth_base,
+                message,
+            } => write!(
+                formatter,
+                "Jian Project 备鉴权站 {auth_base} 拒绝长期 Token: {message}"
+            ),
             Self::Transient(message) => write!(formatter, "Jian Project 鉴权临时失败: {message}"),
         }
     }
@@ -205,6 +227,7 @@ impl JianAuthManager {
             return Ok(cached.clone());
         }
 
+        let is_primary_auth = auth_base == self.config.primary_auth_url;
         let access = match self.exchange_refresh_token(&refresh_token, auth_base).await {
             Ok((access, refreshed_expiry)) => {
                 if let Some(expires_at) = refreshed_expiry {
@@ -218,7 +241,20 @@ impl JianAuthManager {
                 access
             }
             Err(error) => {
-                // 磁盘持久化的长期 Token 失效时自动清理，防止后续重复触发无效换票
+                // 仅主鉴权站确认长期 Token 失效（4201/4202）时才清理本地持久化文件；
+                // 备鉴权站拒绝时（例如主备鉴权库未同步或独立）绝不删盘、绝不清空主服缓存，交由上层立刻回切主服
+                if !is_primary_auth {
+                    return match error {
+                        JianAuthError::Terminal { code, message } => {
+                            Err(JianAuthError::BackupRejected {
+                                code,
+                                auth_base: auth_base.to_string(),
+                                message,
+                            })
+                        }
+                        other => Err(other),
+                    };
+                }
                 if from_disk
                     && matches!(
                         error,
@@ -880,6 +916,89 @@ mod tests {
         })?;
         let result = manager.get_access_token("http://127.0.0.1:1", false).await;
         anyhow::ensure!(matches!(result, Err(JianAuthError::NotConfigured)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn backup_auth_4201_preserves_persisted_token_and_primary_access_cache()
+    -> anyhow::Result<()> {
+        use axum::{Router, routing::post};
+
+        async fn primary_refresh() -> axum::Json<serde_json::Value> {
+            axum::Json(serde_json::json!({
+                "ok": true,
+                "token": "rt_primary_only",
+                "expires_after_min": 259200,
+                "max_connections": 3
+            }))
+        }
+
+        async fn primary_access() -> axum::Json<serde_json::Value> {
+            axum::Json(serde_json::json!({
+                "ok": true,
+                "token": "at_primary_cached",
+                "expires_after_sec": 3600,
+                "max_connections": 3
+            }))
+        }
+
+        async fn backup_access() -> axum::Json<serde_json::Value> {
+            axum::Json(serde_json::json!({
+                "ok": false,
+                "code": 4201,
+                "error": "invalid_refresh_token"
+            }))
+        }
+
+        let primary_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let primary_addr = primary_listener.local_addr()?;
+        let primary_server = tokio::spawn(async move {
+            let app = Router::new()
+                .route("/api/refresh", post(primary_refresh))
+                .route("/api/access", post(primary_access));
+            let _result = axum::serve(primary_listener, app).await;
+        });
+
+        let backup_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let backup_addr = backup_listener.local_addr()?;
+        let backup_server = tokio::spawn(async move {
+            let app = Router::new().route("/api/access", post(backup_access));
+            let _result = axum::serve(backup_listener, app).await;
+        });
+
+        let temp_dir = tempfile::tempdir()?;
+        let token_path = temp_dir.path().join("jian-token.json");
+        let primary_url = format!("http://{primary_addr}");
+        let backup_url = format!("http://{backup_addr}");
+        let manager = JianAuthManager::new(JianAuthConfig {
+            primary_auth_url: primary_url.clone(),
+            backup_auth_url: backup_url.clone(),
+            refresh_token: None,
+            login_key: Some("lk_primary_once".to_string()),
+            token_store_path: token_path.clone(),
+        })?;
+
+        let primary_token = manager.get_access_token(&primary_url, false).await?;
+        anyhow::ensure!(primary_token.token == "at_primary_cached");
+        anyhow::ensure!(token_path.exists());
+
+        // 备服返回 4201 时必须返回 BackupRejected，且不得删除磁盘 Token 或清空主服缓存
+        let backup_result = manager.get_access_token(&backup_url, false).await;
+        anyhow::ensure!(matches!(
+            backup_result,
+            Err(JianAuthError::BackupRejected {
+                code: Some(4201),
+                ..
+            })
+        ));
+        anyhow::ensure!(token_path.exists());
+
+        // 立刻回切主服仍应直接命中缓存并继续工作
+        let reused_primary = manager.get_access_token(&primary_url, false).await?;
+        anyhow::ensure!(reused_primary.token == "at_primary_cached");
+
+        primary_server.abort();
+        backup_server.abort();
         Ok(())
     }
 }

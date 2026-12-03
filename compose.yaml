@@ -2,6 +2,7 @@ name: disaster-alert
 
 services:
   disaster-alert:
+    image: ${DISASTER_ALERT_IMAGE:-ghcr.io/bitjarvis/disaster-alert:latest}
     build:
       context: .
     restart: unless-stopped
@@ -10,14 +11,24 @@ services:
     environment:
       SERVER_HOST: 0.0.0.0
       SERVER_PORT: ${SERVER_PORT:-30010}
+      # 固定容器内持久化路径，覆盖 .env 中可能残留的宿主机相对路径
       DB_PATH: /data/disaster-alert.fjall
+      JIAN_TOKEN_STORE_PATH: /data/jian-project-token.json
+      TZ: ${TZ:-Asia/Shanghai}
     ports:
       - target: ${SERVER_PORT:-30010}
         published: ${SERVER_PORT:-30010}
         host_ip: ${SERVER_PUBLISH_HOST:-127.0.0.1}
         protocol: tcp
+    # 首次启动前若从零部署或沿用现有 ./data 目录，请先确保容器用户 UID/GID 10001 拥有读写权限：
+    # mkdir -p ./data && chown -R 10001:10001 ./data
     volumes:
-      - disaster-alert-data:/data
+      - ${DATA_DIR:-./data}:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
     healthcheck:
       test:
         - CMD
@@ -32,6 +43,3 @@ services:
       retries: 3
     # Shutdown can use three sequential timeout windows plus forced cleanup.
     stop_grace_period: 16m
-
-volumes:
-  disaster-alert-data:

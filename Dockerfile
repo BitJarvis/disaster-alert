@@ -8,25 +8,31 @@ COPY benches ./benches
 COPY src ./src
 COPY web ./web
 
-RUN cargo build --locked --release --bin disaster-alert
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    cargo build --locked --release --bin disaster-alert \
+    && cargo build --locked --release --features migration --bin disaster-alert-migrate
 
 FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update \
-    && apt-get install --yes --no-install-recommends ca-certificates curl libgcc-s1 \
+    && apt-get install --yes --no-install-recommends ca-certificates curl libgcc-s1 tzdata \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10001 disaster-alert \
     && useradd --system --uid 10001 --gid disaster-alert --home-dir /app disaster-alert \
     && install --directory --owner disaster-alert --group disaster-alert /app /data
 
 COPY --from=builder /build/target/release/disaster-alert /usr/local/bin/disaster-alert
+COPY --from=builder /build/target/release/disaster-alert-migrate /usr/local/bin/disaster-alert-migrate
 
 USER disaster-alert
 WORKDIR /app
 
 ENV SERVER_HOST=0.0.0.0 \
     SERVER_PORT=30010 \
-    DB_PATH=/data/disaster-alert.fjall
+    DB_PATH=/data/disaster-alert.fjall \
+    JIAN_TOKEN_STORE_PATH=/data/jian-project-token.json \
+    TZ=Asia/Shanghai
 
 EXPOSE 30010
 VOLUME ["/data"]

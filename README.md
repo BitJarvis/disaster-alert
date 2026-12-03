@@ -26,7 +26,7 @@
 克隆仓库并准备配置：
 
 ```bash
-git clone https://github.com/noctiro/disaster-alert.git
+git clone https://github.com/BitJarvis/disaster-alert.git
 cd disaster-alert
 cp .env.example .env
 ```
@@ -37,24 +37,33 @@ cp .env.example .env
 openssl rand 32 | base64 | tr '+/' '-_' | tr -d '=\n'
 ```
 
-编辑 `.env`，填写通知详情页访问地址和上一步生成的私钥：
+编辑 `.env`，填写通知详情页访问地址、上一步生成的私钥、Jian Project 凭证及部署确认开关：
 
 ```dotenv
 ALERT_DETAIL_BASE_URL=https://alerts.example.com
 ALERT_SIGNING_KEY=生成的私钥
-```
-
-阅读[使用与部署责任](#使用与部署责任)后，如确认接受实例运营责任，再设置：
-
-```dotenv
+JIAN_LOGIN_KEY=lk_一次性登录密钥
+# 如已在运营并确认责任条款
 INSTANCE_TERMS_ACCEPTED=true
 ```
 
-启动服务：
+准备持久化目录权限（容器内以 UID/GID `10001` 运行，`./data` 会保存 Fjall 数据库与 `jian-project-token.json`）：
 
 ```bash
-docker compose up -d --build
+mkdir -p ./data && chown -R 10001:10001 ./data
 ```
+
+启动服务（二选一）：
+
+- **方式一：拉取 GitHub Actions 自动构建的 GHCR 镜像（推荐，适合小内存服务器）**
+  ```bash
+  docker compose pull
+  docker compose up -d --no-build
+  ```
+- **方式二：在服务器本机源码构建镜像**
+  ```bash
+  docker compose up -d --build
+  ```
 
 检查状态和日志：
 
@@ -62,6 +71,18 @@ docker compose up -d --build
 docker compose ps
 docker compose logs -f disaster-alert
 ```
+
+#### 从现有裸机直接切换至 Docker Compose（无损保留订阅与令牌）
+
+如果你已在宿主机直接跑过本项目且 `./data/disaster-alert.fjall` 与 `./data/jian-project-token.json` 已存在：
+
+1. 停止当前裸机进程（Fjall 数据库目录同一时刻只允许一个进程打开）。
+2. 为 `./data` 授予容器用户权限后启动容器（`compose.yaml` 会自动把容器内 `DB_PATH` 与 `JIAN_TOKEN_STORE_PATH` 指向 `/data/...`，无需删改宿主机 `.env` 里的原路径）：
+   ```bash
+   mkdir -p ./data && chown -R 10001:10001 ./data
+   docker compose pull && docker compose up -d --no-build
+   # 或源码构建：docker compose up -d --build
+   ```
 
 可选应用配置见[配置](#配置)。
 
@@ -88,30 +109,33 @@ cargo build --release
 
 ```bash
 git pull --ff-only
-docker compose up -d --build
+docker compose pull && docker compose up -d --no-build
+# 如需本机重新编译：docker compose up -d --build
 ```
 
-数据库保存在 Docker 命名卷中。`docker compose down` 不会删除数据库；`docker compose down -v` 会永久删除数据库。
+数据库与 Jian Project 持久化令牌统一保存在宿主机 `./data`（可通过 `.env` 中的 `DATA_DIR` 修改）并挂载至容器 `/data`。`docker compose down` 不会删除 `./data` 中的数据库和令牌文件。
 
 数据库目录只能由一个应用实例使用，不要增加 `disaster-alert` 服务的副本数。Compose 会等待服务优雅退出并完成数据库刷盘。
 
 ### 迁移旧版 sled 数据
 
-以下步骤适用于手动部署。只迁移旧版订阅时，先编译迁移工具：
+若是从旧版 `./data/disaster-alert.db` 首次升级，镜像中已内置 `disaster-alert-migrate` 工具，停止旧进程并将 `./data` 权限设为 `10001:10001` 后可直接在容器内执行迁移：
+
+```bash
+docker compose run --rm --entrypoint disaster-alert-migrate \
+  disaster-alert /data/disaster-alert.db /data/disaster-alert.fjall
+```
+
+不使用 Docker 的手动部署场景，可先在本机编译迁移工具：
 
 ```bash
 cargo build --release --features migration --bin disaster-alert-migrate
-```
-
-停止旧服务后执行：
-
-```bash
 ./target/release/disaster-alert-migrate \
   ./data/disaster-alert.db/ \
   ./data/disaster-alert.fjall
 ```
 
-迁移完成后，将 `DB_PATH` 指向新目录。迁移工具只迁移订阅，不迁移旧通知任务和历史记录。迁移期间不要同时运行新旧服务。
+迁移完成后，将手动部署的 `DB_PATH` 指向新目录（Docker 部署已通过 `compose.yaml` 固定为 `/data/disaster-alert.fjall`）。迁移工具只迁移订阅，不迁移旧通知任务和历史记录。迁移期间不要同时运行新旧服务。
 
 ## 配置
 
