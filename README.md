@@ -49,40 +49,56 @@ INSTANCE_TERMS_ACCEPTED=true
 
 准备持久化目录权限（容器内以 UID/GID `10001` 运行，`./data` 会保存 Fjall 数据库与 `jian-project-token.json`）：
 
-```bash
-mkdir -p ./data && chown -R 10001:10001 ./data
-```
+- **一键脚本部署（推荐）**
 
-启动服务（二选一）：
+  仓库根目录提供 [deploy.sh](deploy.sh)，自动完成 `.env` 预检、宿主机进程冲突检查、`./data` 权限准备、启动与健康检查：
 
-- **方式一：拉取 GitHub Actions 自动构建的 GHCR 镜像（推荐，适合小内存服务器）**
   ```bash
-  docker compose pull
-  docker compose up -d --no-build
+  # 拉取最新代码与 GHCR 预构建镜像并启动（默认模式，适合小内存服务器）
+  ./deploy.sh
+
+  # 或在本机从源码构建镜像并启动（追加 -f 启动后实时查看日志）
+  ./deploy.sh build -f
+
+  # 仅执行离线配置与进程冲突自检（不启动容器）
+  ./deploy.sh check
+
+  # 常用运维命令
+  ./deploy.sh status           # 查看容器状态、/health、/api/status 与数据目录权限
+  ./deploy.sh logs             # 实时追踪最近 100 行及后续日志
+  ./deploy.sh restart          # 重启容器并等待就绪
+  ./deploy.sh down             # 停止并移除容器（保留 ./data 数据）
+  ./deploy.sh --no-git-pull    # 跳过 git pull --ff-only
   ```
-- **方式二：在服务器本机源码构建镜像**
+
+- **或手动执行 `docker compose` 命令**
+
   ```bash
-  docker compose up -d --build
+  mkdir -p ./data && chown -R 10001:10001 ./data
+  # 方式一：拉取 GitHub Actions 自动构建的 GHCR 镜像
+  docker compose pull && docker compose up -d --no-build
+  # 方式二：在服务器本机源码构建镜像
+  # docker compose up -d --build
   ```
 
-检查状态和日志：
+  检查状态和日志：
 
-```bash
-docker compose ps
-docker compose logs -f disaster-alert
-```
+  ```bash
+  docker compose ps
+  docker compose logs -f disaster-alert
+  ```
 
 #### 从现有裸机直接切换至 Docker Compose（无损保留订阅与令牌）
 
 如果你已在宿主机直接跑过本项目且 `./data/disaster-alert.fjall` 与 `./data/jian-project-token.json` 已存在：
 
-1. 停止当前裸机进程（Fjall 数据库目录同一时刻只允许一个进程打开）。
-2. 为 `./data` 授予容器用户权限后启动容器（`compose.yaml` 会自动把容器内 `DB_PATH` 与 `JIAN_TOKEN_STORE_PATH` 指向 `/data/...`，无需删改宿主机 `.env` 里的原路径）：
+1. 停止当前裸机进程（Fjall 数据库目录同一时刻只允许一个进程打开；`./deploy.sh` 启动前也会自动拦截尚未停止的宿主机裸机进程）。
+2. 直接执行一键部署脚本完成权限修正与容器切换：
    ```bash
-   mkdir -p ./data && chown -R 10001:10001 ./data
-   docker compose pull && docker compose up -d --no-build
-   # 或源码构建：docker compose up -d --build
+   ./deploy.sh
+   # 或本机源码构建：./deploy.sh build
    ```
+   （`compose.yaml` 会自动把容器内 `DB_PATH` 与 `JIAN_TOKEN_STORE_PATH` 指向 `/data/...`，无需删改宿主机 `.env` 里的原路径。）
 
 可选应用配置见[配置](#配置)。
 
@@ -108,22 +124,25 @@ cargo build --release
 ### 更新 Docker Compose 部署
 
 ```bash
-git pull --ff-only
-docker compose pull && docker compose up -d --no-build
-# 如需本机重新编译：docker compose up -d --build
+./deploy.sh
+# 或本机重新编译：./deploy.sh build
+# 也可手动执行：
+# git pull --ff-only && docker compose pull && docker compose up -d --no-build
 ```
 
-数据库与 Jian Project 持久化令牌统一保存在宿主机 `./data`（可通过 `.env` 中的 `DATA_DIR` 修改）并挂载至容器 `/data`。`docker compose down` 不会删除 `./data` 中的数据库和令牌文件。
+数据库与 Jian Project 持久化令牌统一保存在宿主机 `./data`（可通过 `.env` 中的 `DATA_DIR` 修改）并挂载至容器 `/data`。`./deploy.sh down`（或 `docker compose down`）不会删除 `./data` 中的数据库和令牌文件。
 
 数据库目录只能由一个应用实例使用，不要增加 `disaster-alert` 服务的副本数。Compose 会等待服务优雅退出并完成数据库刷盘。
 
 ### 迁移旧版 sled 数据
 
-若是从旧版 `./data/disaster-alert.db` 首次升级，镜像中已内置 `disaster-alert-migrate` 工具，停止旧进程并将 `./data` 权限设为 `10001:10001` 后可直接在容器内执行迁移：
+若是从旧版 `./data/disaster-alert.db` 首次升级，镜像中已内置 `disaster-alert-migrate` 工具，停止旧进程（或执行 `./deploy.sh down`）后可直接通过脚本在容器内完成权限准备与一次性迁移：
 
 ```bash
-docker compose run --rm --entrypoint disaster-alert-migrate \
-  disaster-alert /data/disaster-alert.db /data/disaster-alert.fjall
+./deploy.sh migrate
+# 或手动执行（先确保 ./data 属主为 10001:10001）：
+# docker compose run --rm --entrypoint disaster-alert-migrate \
+#   disaster-alert /data/disaster-alert.db /data/disaster-alert.fjall
 ```
 
 不使用 Docker 的手动部署场景，可先在本机编译迁移工具：
