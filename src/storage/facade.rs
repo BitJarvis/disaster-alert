@@ -63,6 +63,11 @@ impl Storage {
         self.inner.backlog_counts()
     }
 
+    /// 一次性将存量活跃订阅的气象预警最低严重度迁移为蓝色（1）
+    pub(crate) fn migrate_weather_warning_min_severity_to_blue(&self) -> Result<usize> {
+        self.inner.migrate_weather_warning_min_severity_to_blue()
+    }
+
     pub(crate) fn prune_retained_data(&self, policy: RetentionPolicy) -> Result<PruneStats> {
         let now = try_now_millis()?;
         let stats = self.inner.prune(

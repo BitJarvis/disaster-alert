@@ -509,6 +509,8 @@ components:
           type: integer
           minimum: 1
           maximum: 4
+          default: 1
+          description: 最低严重度（1=蓝色/信息，2=黄色，3=橙色，4=红色，默认 1）。
         fallback_radius_km:
           type: number
           format: double

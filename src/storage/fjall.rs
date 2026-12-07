@@ -3,8 +3,8 @@ use crate::delivery::{DeadLetterItem, DeliveryBatch, DeliverySuccess, RetryItem}
 use crate::events::MatchJob;
 use crate::matching::{MatchPlan, MatchScope, PostingBlock};
 use crate::models::{
-    DisasterCategory, DisasterEvent, IncidentCapacity, IncidentId, IncidentRecord, ProviderChannel,
-    Subscription, parse_event_epoch,
+    AlertRule, DisasterCategory, DisasterEvent, IncidentCapacity, IncidentId, IncidentRecord,
+    ProviderChannel, Subscription, parse_event_epoch,
 };
 use crate::subscriptions::{
     CompiledSubscription, DestinationNumericId, MatchPostingKey, SubscriptionCompiler,
@@ -23,6 +23,9 @@ const CORRELATION_WINDOW_SECONDS: i64 = 120;
 const CORRELATION_DISTANCE_KM: f64 = 100.0;
 const CORRELATION_MAGNITUDE_DELTA: f64 = 1.0;
 const MAX_CORRELATION_CANDIDATES: usize = 1_024;
+/// 一次性存量数据迁移标记：将已有订阅的气象预警最低严重度统一调整为蓝色（1）
+const WEATHER_WARNING_MIN_SEVERITY_BLUE_MIGRATION_KEY: &[u8] =
+    b"migration:weather_warning_min_severity_blue_v1";
 
 #[derive(Clone)]
 pub(crate) struct FjallStorage {
@@ -774,6 +777,79 @@ impl FjallStorage {
         id: SubscriptionId,
     ) -> Result<Option<StoredSubscription>> {
         get_record(&self.subscriptions, &id.0.to_be_bytes())
+    }
+
+    /// 一次性将存量活跃订阅中的气象预警最低严重度迁移为蓝色（`1`），
+    /// 并保持 `generation`、其余灾种规则及后续手动修改不受影响
+    pub(crate) fn migrate_weather_warning_min_severity_to_blue(&self) -> Result<usize> {
+        let _lock = self
+            .subscription_lock
+            .lock()
+            .map_err(|error| anyhow::anyhow!("Fjall mutation lock poisoned: {error}"))?;
+        if self
+            .meta
+            .get(WEATHER_WARNING_MIN_SEVERITY_BLUE_MIGRATION_KEY)?
+            .is_some()
+        {
+            return Ok(0);
+        }
+
+        let now_ms = super::try_now_millis()?;
+        let mut updates = Vec::new();
+        for item in self.subscriptions.iter() {
+            let mut record: StoredSubscription = decode(&item.value()?)?;
+            if !record.active {
+                continue;
+            }
+            let mut changed = false;
+            for alert in &mut record.subscription.alerts {
+                if let AlertRule::WeatherWarning { min_severity, .. } = alert
+                    && *min_severity != 1
+                {
+                    *min_severity = 1;
+                    changed = true;
+                }
+            }
+            if !changed {
+                continue;
+            }
+            record.subscription.validate().map_err(|error| {
+                anyhow::anyhow!("invalid subscription during migration: {error}")
+            })?;
+            record.subscription.updated_at = now_ms;
+            let compiled = SubscriptionCompiler::compile(
+                record.id,
+                record.destination_id,
+                record.generation,
+                &record.subscription,
+            )?;
+            updates.push((record, compiled));
+        }
+
+        let updated_count = updates.len();
+        let mut batch = self.db.batch();
+        for (record, compiled) in updates {
+            batch.insert(
+                &self.subscriptions,
+                record.id.0.to_be_bytes(),
+                encode(&record)?,
+            );
+            batch.insert(
+                &self.compiled_subscriptions,
+                record.id.0.to_be_bytes(),
+                encode(&compiled)?,
+            );
+        }
+        batch.insert(
+            &self.meta,
+            WEATHER_WARNING_MIN_SEVERITY_BLUE_MIGRATION_KEY,
+            b"1",
+        );
+        batch
+            .commit()
+            .context("failed to commit weather warning min_severity blue migration")?;
+        self.persist()?;
+        Ok(updated_count)
     }
 
     pub(crate) fn stored_subscription_by_destination(
@@ -2285,6 +2361,7 @@ mod tests {
     use super::*;
     use crate::delivery::{DeliveryBatch, DeliveryRow, DeliverySuccess, RetryItem};
     use crate::events::EventCoordinator;
+    use crate::matching::MatchEngine;
     use crate::models::{
         AdministrativeRegion, AlertRule, DisasterCategory, DisasterEvent, GeoPoint, IncidentId,
         IntensityBand, InterruptionLevel, MonitoringTarget, NotificationDestination,
@@ -3042,6 +3119,206 @@ mod tests {
         anyhow::ensure!(storage.incident(&first_job.incident_id)?.is_some());
         anyhow::ensure!(storage.event(second_job.event_revision)?.is_none());
         anyhow::ensure!(!storage.incident_aliases.is_empty()?);
+        Ok(())
+    }
+
+    #[test]
+    fn migrates_existing_weather_warning_min_severity_to_blue_once() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let storage = FjallStorage::open(directory.path())?;
+        let target = || MonitoringTarget {
+            label: "上海".to_string(),
+            point: GeoPoint {
+                latitude: 31.2304,
+                longitude: 121.4737,
+            },
+            region: AdministrativeRegion {
+                province: "上海市".to_string(),
+                city: "上海市".to_string(),
+                district: String::new(),
+            },
+        };
+        let make_subscription = |device_key: &str, alerts: Vec<AlertRule>| {
+            Subscription::new(
+                NotificationDestination::Bark {
+                    base_url: "https://api.day.app".to_string(),
+                    device_key: device_key.to_string(),
+                },
+                vec![target()],
+                alerts,
+            )
+        };
+
+        let sub_a = storage.store_subscription(make_subscription(
+            "deviceA",
+            vec![
+                AlertRule::WeatherWarning {
+                    sources: SourceSelection::All,
+                    min_severity: 2,
+                    fallback_radius_km: 100.0,
+                },
+                AlertRule::Tsunami {
+                    sources: SourceSelection::All,
+                    min_severity: 2,
+                },
+            ],
+        ))?;
+        let sub_b = storage.store_subscription(make_subscription(
+            "deviceB",
+            vec![AlertRule::WeatherWarning {
+                sources: SourceSelection::All,
+                min_severity: 3,
+                fallback_radius_km: 50.0,
+            }],
+        ))?;
+        let sub_c = storage.store_subscription(make_subscription(
+            "deviceC",
+            vec![AlertRule::default_for(DisasterCategory::EarthquakeReport)],
+        ))?;
+        let sub_d = storage.store_subscription(make_subscription(
+            "deviceD",
+            vec![AlertRule::WeatherWarning {
+                sources: SourceSelection::All,
+                min_severity: 4,
+                fallback_radius_km: 100.0,
+            }],
+        ))?;
+        anyhow::ensure!(storage.deactivate_subscription(sub_d.id)?);
+
+        let updated = storage.migrate_weather_warning_min_severity_to_blue()?;
+        anyhow::ensure!(updated == 2);
+
+        let migrated_a = storage
+            .stored_subscription(sub_a.id)?
+            .context("missing migrated sub_a")?;
+        let compiled_a = storage
+            .compiled_subscription(sub_a.id)?
+            .context("missing compiled sub_a")?;
+        anyhow::ensure!(migrated_a.generation == sub_a.generation);
+        anyhow::ensure!(matches!(
+            migrated_a
+                .subscription
+                .alert(DisasterCategory::WeatherWarning),
+            Some(AlertRule::WeatherWarning {
+                min_severity: 1,
+                ..
+            })
+        ));
+        anyhow::ensure!(matches!(
+            migrated_a.subscription.alert(DisasterCategory::Tsunami),
+            Some(AlertRule::Tsunami {
+                min_severity: 2,
+                ..
+            })
+        ));
+        anyhow::ensure!(
+            compiled_a
+                .rules
+                .iter()
+                .find(|rule| rule.category == DisasterCategory::WeatherWarning)
+                .is_some_and(|rule| rule.min_severity == 1)
+        );
+        anyhow::ensure!(
+            compiled_a
+                .rules
+                .iter()
+                .find(|rule| rule.category == DisasterCategory::Tsunami)
+                .is_some_and(|rule| rule.min_severity == 2)
+        );
+
+        let migrated_b = storage
+            .stored_subscription(sub_b.id)?
+            .context("missing migrated sub_b")?;
+        let compiled_b = storage
+            .compiled_subscription(sub_b.id)?
+            .context("missing compiled sub_b")?;
+        anyhow::ensure!(matches!(
+            migrated_b
+                .subscription
+                .alert(DisasterCategory::WeatherWarning),
+            Some(AlertRule::WeatherWarning {
+                min_severity: 1,
+                ..
+            })
+        ));
+        anyhow::ensure!(
+            compiled_b
+                .rules
+                .iter()
+                .find(|rule| rule.category == DisasterCategory::WeatherWarning)
+                .is_some_and(|rule| rule.min_severity == 1)
+        );
+
+        let unchanged_c = storage
+            .stored_subscription(sub_c.id)?
+            .context("missing sub_c")?;
+        anyhow::ensure!(
+            unchanged_c
+                .subscription
+                .alert(DisasterCategory::WeatherWarning)
+                .is_none()
+        );
+        let unchanged_d = storage
+            .stored_subscription(sub_d.id)?
+            .context("missing sub_d")?;
+        anyhow::ensure!(!unchanged_d.active);
+        anyhow::ensure!(storage.compiled_subscription(sub_d.id)?.is_none());
+
+        let source = test_source(DisasterCategory::WeatherWarning, 0);
+        let blue_weather_event = DisasterEvent {
+            category: DisasterCategory::WeatherWarning,
+            channel: source.channel,
+            source: source.id.to_string(),
+            event_id: "weather-blue-1".to_string(),
+            revision: "1".to_string(),
+            report_num: 1,
+            title: "上海市气象台发布雷电蓝色预警".to_string(),
+            description: "预计未来6小时内可能发生雷电活动".to_string(),
+            latitude: Some(31.2304),
+            longitude: Some(121.4737),
+            magnitude: None,
+            depth_km: None,
+            affected_regions: vec!["上海市".to_string()],
+            radius_km: None,
+            level: 1,
+            occurred_at: "2026-12-07T02:00:00Z".to_string(),
+            final_report: false,
+            cancel: false,
+            training: false,
+        };
+        let plan = MatchPlan::for_event(&blue_weather_event)?;
+        let blocks = storage.posting_blocks(&plan)?;
+        let compiled = storage.load_compiled_blocks(&blocks)?;
+        let matched_ids = MatchEngine::new(2)?
+            .match_blocks(Arc::new(blue_weather_event), blocks, &compiled)
+            .into_iter()
+            .map(|row| row.subscription_id)
+            .collect::<std::collections::HashSet<_>>();
+        anyhow::ensure!(matched_ids.contains(&sub_a.id));
+        anyhow::ensure!(matched_ids.contains(&sub_b.id));
+        anyhow::ensure!(!matched_ids.contains(&sub_c.id));
+        anyhow::ensure!(!matched_ids.contains(&sub_d.id));
+
+        // 验证一次性幂等标记生效：后续用户显式选择的更高阈值不会被二次覆盖
+        let sub_e = storage.store_subscription(make_subscription(
+            "deviceE",
+            vec![AlertRule::WeatherWarning {
+                sources: SourceSelection::All,
+                min_severity: 3,
+                fallback_radius_km: 100.0,
+            }],
+        ))?;
+        anyhow::ensure!(storage.migrate_weather_warning_min_severity_to_blue()? == 0);
+        let kept_e = storage
+            .stored_subscription(sub_e.id)?
+            .context("missing sub_e")?;
+        anyhow::ensure!(matches!(
+            kept_e.subscription.alert(DisasterCategory::WeatherWarning),
+            Some(AlertRule::WeatherWarning {
+                min_severity: 3,
+                ..
+            })
+        ));
         Ok(())
     }
 }

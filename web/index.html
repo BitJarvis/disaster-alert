@@ -1134,6 +1134,7 @@
     const instanceTermsAccepted = !document.querySelector("#instance-terms-dialog");
     const storageKey = "disaster_subscription_draft_v3";
     const legacyStorageKey = "disaster_subscription_draft_v2";
+    const weatherSeverityBlueMigrationKey = "disaster_weather_min_severity_blue_v1";
     const form = document.querySelector("#subscribe-form");
     const barkInput = document.querySelector("#bark-id");
     const barkUrlInput = document.querySelector("#bark-url");
@@ -2121,6 +2122,18 @@
       }));
       delete subscriptionDraft.legacy_alerts;
       delete subscriptionDraft.legacy_disabled_alerts;
+      // 一次性迁移老用户浏览器草稿中的气象预警最低严重度到蓝色（1）
+      let migratedWeatherDraft = false;
+      try {
+        migratedWeatherDraft = localStorage.getItem(weatherSeverityBlueMigrationKey) === "1";
+      } catch {}
+      if (!migratedWeatherDraft) {
+        const weatherRule = subscriptionDraft.alerts_by_category.weather_warning?.rule;
+        if (weatherRule && weatherRule.min_severity !== 1) {
+          weatherRule.min_severity = 1;
+        }
+        try { localStorage.setItem(weatherSeverityBlueMigrationKey, "1"); } catch {}
+      }
       renderDisasterGroups();
     }
 

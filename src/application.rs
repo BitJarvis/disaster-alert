@@ -82,6 +82,21 @@ async fn run() -> Result<()> {
         .await
         .context("database open task failed")??;
     tracing::info!(event = "database.opened", db_path = %config.db_path, "database.opened");
+    let migrate_storage = storage.clone();
+    let migrated_weather_subscriptions = tokio::task::spawn_blocking(move || {
+        migrate_storage.migrate_weather_warning_min_severity_to_blue()
+    })
+    .await
+    .context("weather warning severity migration task failed")?
+    .context("failed to migrate existing weather warning min_severity to blue")?;
+    if migrated_weather_subscriptions > 0 {
+        tracing::info!(
+            event = "database.weather_warning_min_severity_migrated",
+            target_min_severity = 1,
+            updated_subscriptions = migrated_weather_subscriptions,
+            "database.weather_warning_min_severity_migrated"
+        );
+    }
     let prune_storage = storage.clone();
     let retention_policy = RetentionPolicy {
         incident_days: config.incident_retention_days,

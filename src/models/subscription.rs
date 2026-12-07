@@ -164,7 +164,7 @@ impl AlertRule {
             },
             DisasterCategory::WeatherWarning => Self::WeatherWarning {
                 sources,
-                min_severity: 2,
+                min_severity: 1,
                 fallback_radius_km: 100.0,
             },
             DisasterCategory::Tsunami => Self::Tsunami {
@@ -753,5 +753,23 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn default_weather_warning_severity_is_blue() {
+        assert!(matches!(
+            AlertRule::default_for(DisasterCategory::WeatherWarning),
+            AlertRule::WeatherWarning {
+                min_severity: 1,
+                ..
+            }
+        ));
+        assert!(matches!(
+            AlertRule::default_for(DisasterCategory::Tsunami),
+            AlertRule::Tsunami {
+                min_severity: 2,
+                ..
+            }
+        ));
     }
 }
