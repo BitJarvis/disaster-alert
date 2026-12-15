@@ -527,7 +527,10 @@ impl EventRuntime {
                 .context("MatchJob references missing event")?;
             let category = event.category;
             let mut rows = if event.cancel {
-                cancellation_rows(storage.delivered_rows(&job.incident_id, event.category)?)
+                cancellation_rows(
+                    event.category,
+                    storage.delivered_rows(&job.incident_id, event.category)?,
+                )
             } else {
                 let plan = MatchPlan::for_event(&event)?;
                 let blocks = storage.posting_blocks(&plan)?;
@@ -1562,9 +1565,17 @@ fn sanitize_event(mut event: DisasterEvent) -> std::result::Result<DisasterEvent
     Ok(event)
 }
 
-fn cancellation_rows(mut rows: Vec<DeliveryRow>) -> Vec<DeliveryRow> {
+/// 按灾种设置解除或取消通知的中断级别，
+/// 气象预警若原通知为静默则解除仍保持静默，用户调高过提醒级别时解除降为主动提醒，其余灾种统一使用主动提醒
+fn cancellation_rows(category: DisasterCategory, mut rows: Vec<DeliveryRow>) -> Vec<DeliveryRow> {
     for row in &mut rows {
-        row.interruption_level = InterruptionLevel::Active;
+        row.interruption_level = if category == DisasterCategory::WeatherWarning
+            && row.interruption_level == InterruptionLevel::Passive
+        {
+            InterruptionLevel::Passive
+        } else {
+            InterruptionLevel::Active
+        };
     }
     rows
 }
@@ -1670,12 +1681,31 @@ mod tests {
             intensity_cent: 250,
         };
 
-        let rows = cancellation_rows(vec![historical]);
+        let rows = cancellation_rows(DisasterCategory::EarthquakeWarning, vec![historical]);
 
         assert_eq!(rows[0].generation, historical.generation);
         assert_eq!(rows[0].interruption_level, InterruptionLevel::Active);
         assert_eq!(rows[0].subscription_id, historical.subscription_id);
         assert_eq!(rows[0].destination_id, historical.destination_id);
+
+        let weather_rows = cancellation_rows(
+            DisasterCategory::WeatherWarning,
+            vec![
+                historical,
+                DeliveryRow {
+                    interruption_level: InterruptionLevel::Critical,
+                    ..historical
+                },
+            ],
+        );
+        assert_eq!(
+            weather_rows[0].interruption_level,
+            InterruptionLevel::Passive
+        );
+        assert_eq!(
+            weather_rows[1].interruption_level,
+            InterruptionLevel::Active
+        );
     }
 
     #[test]

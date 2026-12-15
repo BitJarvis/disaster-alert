@@ -143,7 +143,9 @@ fn match_compiled_with_context(
         } else {
             0.0
         };
-        let interruption_level = if rule.intensity_bands.is_empty() {
+        let interruption_level = if event.category == DisasterCategory::WeatherWarning {
+            rule.weather_interruption_level
+        } else if rule.intensity_bands.is_empty() {
             bark_level(event.level)
         } else {
             let value = estimated.round() as u8;
@@ -314,6 +316,7 @@ mod tests {
                 min_severity: 1,
                 distance_km: 100.0,
                 earthquake_report_scope: EarthquakeReportScope::All,
+                weather_interruption_level: InterruptionLevel::Passive,
                 intensity_bands: if category == DisasterCategory::EarthquakeWarning {
                     vec![CompiledIntensityBand {
                         min: 0,
@@ -434,5 +437,54 @@ mod tests {
         // 改为 All 模式后，斐济地震也命中
         sub.rules[0].earthquake_report_scope = EarthquakeReportScope::All;
         assert!(match_compiled(&sub, &fiji_eq).is_some());
+    }
+
+    #[test]
+    fn weather_warnings_use_configured_interruption_level() -> Result<()> {
+        let mut sub = subscription(DisasterCategory::WeatherWarning, Some("上海"));
+        for level in 1..=4 {
+            let mut warning = event(DisasterCategory::WeatherWarning);
+            warning.level = level;
+            let matched = match_compiled(&sub, &warning).context("weather warning should match")?;
+            anyhow::ensure!(matched.interruption_level == InterruptionLevel::Passive);
+        }
+
+        sub.rules[0].weather_interruption_level = InterruptionLevel::Active;
+        let active_warning = event(DisasterCategory::WeatherWarning);
+        anyhow::ensure!(
+            match_compiled(&sub, &active_warning)
+                .context("active weather warning should match")?
+                .interruption_level
+                == InterruptionLevel::Active
+        );
+
+        sub.rules[0].weather_interruption_level = InterruptionLevel::Critical;
+        let critical_warning = event(DisasterCategory::WeatherWarning);
+        anyhow::ensure!(
+            match_compiled(&sub, &critical_warning)
+                .context("critical weather warning should match")?
+                .interruption_level
+                == InterruptionLevel::Critical
+        );
+
+        let tsunami_sub = subscription(DisasterCategory::Tsunami, Some("上海"));
+        let mut tsunami_yellow = event(DisasterCategory::Tsunami);
+        tsunami_yellow.level = 2;
+        anyhow::ensure!(
+            match_compiled(&tsunami_sub, &tsunami_yellow)
+                .context("yellow tsunami should match")?
+                .interruption_level
+                == InterruptionLevel::Active
+        );
+
+        let mut tsunami_orange = event(DisasterCategory::Tsunami);
+        tsunami_orange.level = 3;
+        anyhow::ensure!(
+            match_compiled(&tsunami_sub, &tsunami_orange)
+                .context("orange tsunami should match")?
+                .interruption_level
+                == InterruptionLevel::Critical
+        );
+        Ok(())
     }
 }

@@ -68,6 +68,12 @@ impl Storage {
         self.inner.migrate_weather_warning_min_severity_to_blue()
     }
 
+    /// 一次性将存量活跃订阅的气象预警通知提醒级别迁移为静默（`Passive`）
+    pub(crate) fn migrate_weather_warning_interruption_level_to_passive(&self) -> Result<usize> {
+        self.inner
+            .migrate_weather_warning_interruption_level_to_passive()
+    }
+
     pub(crate) fn prune_retained_data(&self, policy: RetentionPolicy) -> Result<PruneStats> {
         let now = try_now_millis()?;
         let stats = self.inner.prune(

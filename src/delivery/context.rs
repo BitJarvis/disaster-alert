@@ -258,6 +258,11 @@ fn is_default_earthquake_report_distance_km(distance_km: &f64) -> bool {
     distance_km.to_bits() == default_earthquake_report_distance_km().to_bits()
 }
 
+/// 判断气象预警通知级别是否为缺省 `Passive`，用于省略序列化以保持历史快照内容寻址兼容
+const fn is_default_weather_interruption_level(level: &InterruptionLevel) -> bool {
+    matches!(level, InterruptionLevel::Passive)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "k", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum NotificationRuleSnapshot {
@@ -294,6 +299,13 @@ pub(crate) enum NotificationRuleSnapshot {
         min_severity: u8,
         #[serde(rename = "r")]
         fallback_radius_km: f64,
+        /// 气象预警通知提醒级别（缺省 `Passive` 时省略序列化，保持历史通知快照内容寻址兼容）
+        #[serde(
+            rename = "l",
+            default,
+            skip_serializing_if = "is_default_weather_interruption_level"
+        )]
+        interruption_level: InterruptionLevel,
     },
     Tsunami {
         #[serde(rename = "s")]
@@ -573,10 +585,12 @@ impl NotificationRuleSnapshot {
                 sources,
                 min_severity,
                 fallback_radius_km,
+                interruption_level,
             } => Self::WeatherWarning {
                 sources: NotificationSourcesSnapshot::from_sources(sources),
                 min_severity: *min_severity,
                 fallback_radius_km: *fallback_radius_km,
+                interruption_level: *interruption_level,
             },
             AlertRule::Tsunami {
                 sources,
@@ -748,6 +762,7 @@ fn validate_rule(category: DisasterCategory, rule: &NotificationRuleSnapshot) ->
             sources,
             min_severity,
             fallback_radius_km,
+            interruption_level: _,
         } => {
             anyhow::ensure!(
                 (1..=4).contains(min_severity)

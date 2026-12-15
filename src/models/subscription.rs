@@ -101,6 +101,9 @@ pub enum AlertRule {
         sources: SourceSelection,
         min_severity: u8,
         fallback_radius_km: f64,
+        /// 气象预警通知提醒级别（反序列化缺省时为 `Passive` 静默通知，兼容历史订阅与默认请求）
+        #[serde(default)]
+        interruption_level: InterruptionLevel,
     },
     Tsunami {
         sources: SourceSelection,
@@ -166,6 +169,7 @@ impl AlertRule {
                 sources,
                 min_severity: 1,
                 fallback_radius_km: 100.0,
+                interruption_level: InterruptionLevel::Passive,
             },
             DisasterCategory::Tsunami => Self::Tsunami {
                 sources,
@@ -242,9 +246,11 @@ pub struct IntensityBand {
     pub interruption_level: InterruptionLevel,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// 通知中断级别，默认使用 `Passive` 静默通知
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum InterruptionLevel {
+    #[default]
     Passive,
     Active,
     Critical,
@@ -756,11 +762,12 @@ mod tests {
     }
 
     #[test]
-    fn default_weather_warning_severity_is_blue() {
+    fn default_weather_warning_severity_is_blue() -> anyhow::Result<()> {
         assert!(matches!(
             AlertRule::default_for(DisasterCategory::WeatherWarning),
             AlertRule::WeatherWarning {
                 min_severity: 1,
+                interruption_level: InterruptionLevel::Passive,
                 ..
             }
         ));
@@ -771,5 +778,50 @@ mod tests {
                 ..
             }
         ));
+
+        let omitted: AlertRule = serde_json::from_value(serde_json::json!({
+            "category": "weather_warning",
+            "sources": { "mode": "all" },
+            "min_severity": 1,
+            "fallback_radius_km": 100.0
+        }))?;
+        assert!(matches!(
+            omitted,
+            AlertRule::WeatherWarning {
+                interruption_level: InterruptionLevel::Passive,
+                ..
+            }
+        ));
+
+        let active: AlertRule = serde_json::from_value(serde_json::json!({
+            "category": "weather_warning",
+            "sources": { "mode": "all" },
+            "min_severity": 2,
+            "fallback_radius_km": 100.0,
+            "interruption_level": "active"
+        }))?;
+        assert!(matches!(
+            active,
+            AlertRule::WeatherWarning {
+                interruption_level: InterruptionLevel::Active,
+                ..
+            }
+        ));
+
+        let critical: AlertRule = serde_json::from_value(serde_json::json!({
+            "category": "weather_warning",
+            "sources": { "mode": "all" },
+            "min_severity": 3,
+            "fallback_radius_km": 100.0,
+            "interruption_level": "critical"
+        }))?;
+        assert!(matches!(
+            critical,
+            AlertRule::WeatherWarning {
+                interruption_level: InterruptionLevel::Critical,
+                ..
+            }
+        ));
+        Ok(())
     }
 }

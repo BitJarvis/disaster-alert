@@ -313,15 +313,17 @@ impl BarkNotifier {
             AlertRule::WeatherWarning {
                 min_severity,
                 fallback_radius_km,
+                interruption_level,
                 ..
             } => (
                 "模拟气象预警".to_string(),
                 format!(
-                    "当前规则测试：最低严重度 {min_severity}，坐标回退半径 {fallback_radius_km:.0} km"
+                    "当前规则测试：{} 提醒，最低严重度 {min_severity}，坐标回退半径 {fallback_radius_km:.0} km",
+                    interruption_level.as_str()
                 ),
                 None,
                 None,
-                rule_test_bark_level(*min_severity),
+                interruption_level.as_str(),
                 None,
             ),
             AlertRule::Tsunami { min_severity, .. } => (
@@ -930,8 +932,9 @@ mod tests {
         truncate_utf8_bytes_with_ellipsis,
     };
     use crate::models::{
-        AlertRule, DisasterCategory, DisasterEvent, GeoPoint, MonitoringTarget,
-        NotificationDestination, ProviderChannel, Subscription,
+        AdministrativeRegion, AlertRule, DisasterCategory, DisasterEvent, GeoPoint,
+        InterruptionLevel, MonitoringTarget, NotificationDestination, ProviderChannel,
+        SourceSelection, Subscription,
     };
     use std::time::Duration;
 
@@ -1311,5 +1314,142 @@ mod tests {
                 .as_ref()
                 .is_err_and(|error| { error.is_permanent() && !error.is_invalid_device_token() })
         );
+    }
+
+    #[tokio::test]
+    async fn weather_warning_respects_passive_default_and_user_higher_levels() -> anyhow::Result<()>
+    {
+        async fn capture(
+            axum::extract::State(sender): axum::extract::State<
+                tokio::sync::mpsc::UnboundedSender<serde_json::Value>,
+            >,
+            axum::Json(payload): axum::Json<serde_json::Value>,
+        ) -> axum::Json<serde_json::Value> {
+            let _sent = sender.send(payload);
+            axum::Json(serde_json::json!({ "code": 200 }))
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let app = axum::Router::new()
+            .route("/push", axum::routing::post(capture))
+            .with_state(sender);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let base_url = format!("http://{address}");
+        let passive_subscription = Subscription::new(
+            NotificationDestination::Bark {
+                base_url: base_url.clone(),
+                device_key: "abc123".to_string(),
+            },
+            vec![MonitoringTarget {
+                label: "上海家中".to_string(),
+                point: GeoPoint {
+                    latitude: 31.2,
+                    longitude: 121.5,
+                },
+                region: AdministrativeRegion {
+                    province: "上海市".to_string(),
+                    city: "上海市".to_string(),
+                    district: String::new(),
+                },
+            }],
+            vec![AlertRule::WeatherWarning {
+                sources: SourceSelection::All,
+                min_severity: 4,
+                fallback_radius_km: 100.0,
+                interruption_level: InterruptionLevel::Passive,
+            }],
+        );
+        let critical_subscription = Subscription::new(
+            NotificationDestination::Bark {
+                base_url: base_url.clone(),
+                device_key: "def456".to_string(),
+            },
+            passive_subscription.targets.clone(),
+            vec![AlertRule::WeatherWarning {
+                sources: SourceSelection::All,
+                min_severity: 4,
+                fallback_radius_km: 100.0,
+                interruption_level: InterruptionLevel::Critical,
+            }],
+        );
+        let red_weather_event = DisasterEvent {
+            category: DisasterCategory::WeatherWarning,
+            channel: ProviderChannel::JianProject,
+            source: "jian.weather".to_string(),
+            event_id: "weather-red-1".to_string(),
+            revision: "1".to_string(),
+            report_num: 1,
+            title: "上海市气象台发布暴雨红色预警".to_string(),
+            description: "强降雨持续".to_string(),
+            latitude: Some(31.2),
+            longitude: Some(121.5),
+            magnitude: None,
+            depth_km: None,
+            affected_regions: vec!["上海市".to_string()],
+            radius_km: None,
+            level: 4,
+            occurred_at: "2026-12-15T02:00:00Z".to_string(),
+            final_report: false,
+            cancel: false,
+            training: false,
+        };
+        let notifier = BarkNotifier::new(
+            vec![base_url],
+            2,
+            2,
+            BarkPushConfig::new(Some("alarm".to_string()), 10, "灾害预警".to_string(), true),
+        )?;
+        let passive_recipient =
+            AlertRecipient::new(&passive_subscription, &passive_subscription.targets[0]);
+        let critical_recipient =
+            AlertRecipient::new(&critical_subscription, &critical_subscription.targets[0]);
+
+        notifier
+            .send_disaster_alert(
+                &passive_recipient,
+                "passive",
+                &red_weather_event,
+                None,
+                "https://alerts.example.test/detail",
+            )
+            .await?;
+        notifier.send_rule_test(&passive_subscription).await?;
+
+        for label in ["passive weather warning", "passive weather rule test"] {
+            let payload = receiver
+                .recv()
+                .await
+                .with_context(|| format!("missing Bark payload for {label}"))?;
+            anyhow::ensure!(payload["level"] == "passive");
+            anyhow::ensure!(payload.get("sound").is_none());
+            anyhow::ensure!(payload.get("volume").is_none());
+            anyhow::ensure!(payload.get("call").is_none());
+        }
+
+        notifier
+            .send_disaster_alert(
+                &critical_recipient,
+                "critical",
+                &red_weather_event,
+                None,
+                "https://alerts.example.test/detail",
+            )
+            .await?;
+        notifier.send_rule_test(&critical_subscription).await?;
+
+        for label in ["critical weather warning", "critical weather rule test"] {
+            let payload = receiver
+                .recv()
+                .await
+                .with_context(|| format!("missing Bark payload for {label}"))?;
+            anyhow::ensure!(payload["level"] == "critical");
+            anyhow::ensure!(payload["sound"] == "alarm");
+            anyhow::ensure!(payload["volume"] == 10);
+            anyhow::ensure!(payload["call"] == "1");
+        }
+        server.abort();
+        Ok(())
     }
 }

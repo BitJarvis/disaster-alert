@@ -97,6 +97,21 @@ async fn run() -> Result<()> {
             "database.weather_warning_min_severity_migrated"
         );
     }
+    let migrate_weather_level_storage = storage.clone();
+    let migrated_weather_level_subscriptions = tokio::task::spawn_blocking(move || {
+        migrate_weather_level_storage.migrate_weather_warning_interruption_level_to_passive()
+    })
+    .await
+    .context("weather warning interruption level migration task failed")?
+    .context("failed to migrate existing weather warning interruption_level to passive")?;
+    if migrated_weather_level_subscriptions > 0 {
+        tracing::info!(
+            event = "database.weather_warning_interruption_level_migrated",
+            target_interruption_level = "passive",
+            updated_subscriptions = migrated_weather_level_subscriptions,
+            "database.weather_warning_interruption_level_migrated"
+        );
+    }
     let prune_storage = storage.clone();
     let retention_policy = RetentionPolicy {
         incident_days: config.incident_retention_days,

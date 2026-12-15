@@ -516,6 +516,11 @@ components:
           format: double
           minimum: 1
           maximum: 2000
+        interruption_level:
+          type: string
+          enum: [passive, active, critical]
+          default: passive
+          description: 命中气象预警时的 Bark 通知提醒级别；省略时默认为 `passive`（静默通知）。
     TsunamiRule:
       type: object
       additionalProperties: false

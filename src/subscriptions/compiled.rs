@@ -69,6 +69,9 @@ pub(crate) struct CompiledRule {
     /// 地震速报地域筛选模式（缺省为 `All`，仅 `EarthquakeReport` 规则生效）
     #[serde(default)]
     pub(crate) earthquake_report_scope: EarthquakeReportScope,
+    /// 气象预警通知提醒级别（缺省为 `Passive`，仅 `WeatherWarning` 规则生效）
+    #[serde(default)]
+    pub(crate) weather_interruption_level: InterruptionLevel,
     pub(crate) intensity_bands: Vec<CompiledIntensityBand>,
 }
 
@@ -302,60 +305,78 @@ fn fixed_coordinate(value: f64) -> Result<i32> {
 }
 
 fn compile_rule(rule: &AlertRule) -> Result<CompiledRule> {
-    let (min_magnitude, min_severity, distance_km, earthquake_report_scope, intensity_bands) =
-        match rule {
-            AlertRule::EarthquakeWarning {
-                estimated_intensity_bands,
-                ..
-            } => (
-                0.0,
-                0,
-                20_000.0,
-                EarthquakeReportScope::All,
-                estimated_intensity_bands
-                    .iter()
-                    .map(|band| CompiledIntensityBand {
-                        min: band.min,
-                        max: band.max,
-                        interruption_level: band.interruption_level,
-                    })
-                    .collect(),
-            ),
-            AlertRule::EarthquakeReport {
-                min_magnitude,
-                scope,
-                max_distance_km,
-                ..
-            } => (*min_magnitude, 0, *max_distance_km, *scope, Vec::new()),
-            AlertRule::WeatherWarning {
-                min_severity,
-                fallback_radius_km,
-                ..
-            } => (
-                0.0,
-                *min_severity,
-                *fallback_radius_km,
-                EarthquakeReportScope::All,
-                Vec::new(),
-            ),
-            AlertRule::Tsunami { min_severity, .. } => (
-                0.0,
-                *min_severity,
-                20_000.0,
-                EarthquakeReportScope::All,
-                Vec::new(),
-            ),
-            AlertRule::Typhoon {
-                max_center_distance_km,
-                ..
-            } => (
-                0.0,
-                0,
-                *max_center_distance_km,
-                EarthquakeReportScope::All,
-                Vec::new(),
-            ),
-        };
+    let (
+        min_magnitude,
+        min_severity,
+        distance_km,
+        earthquake_report_scope,
+        weather_interruption_level,
+        intensity_bands,
+    ) = match rule {
+        AlertRule::EarthquakeWarning {
+            estimated_intensity_bands,
+            ..
+        } => (
+            0.0,
+            0,
+            20_000.0,
+            EarthquakeReportScope::All,
+            InterruptionLevel::Passive,
+            estimated_intensity_bands
+                .iter()
+                .map(|band| CompiledIntensityBand {
+                    min: band.min,
+                    max: band.max,
+                    interruption_level: band.interruption_level,
+                })
+                .collect(),
+        ),
+        AlertRule::EarthquakeReport {
+            min_magnitude,
+            scope,
+            max_distance_km,
+            ..
+        } => (
+            *min_magnitude,
+            0,
+            *max_distance_km,
+            *scope,
+            InterruptionLevel::Passive,
+            Vec::new(),
+        ),
+        AlertRule::WeatherWarning {
+            min_severity,
+            fallback_radius_km,
+            interruption_level,
+            ..
+        } => (
+            0.0,
+            *min_severity,
+            *fallback_radius_km,
+            EarthquakeReportScope::All,
+            *interruption_level,
+            Vec::new(),
+        ),
+        AlertRule::Tsunami { min_severity, .. } => (
+            0.0,
+            *min_severity,
+            20_000.0,
+            EarthquakeReportScope::All,
+            InterruptionLevel::Passive,
+            Vec::new(),
+        ),
+        AlertRule::Typhoon {
+            max_center_distance_km,
+            ..
+        } => (
+            0.0,
+            0,
+            *max_center_distance_km,
+            EarthquakeReportScope::All,
+            InterruptionLevel::Passive,
+            Vec::new(),
+        ),
+    };
     let (wildcard_source, source_mask) = match rule.sources() {
         SourceSelection::All => (true, [0_u64; 2]),
         SourceSelection::Include { ids } => {
@@ -378,6 +399,7 @@ fn compile_rule(rule: &AlertRule) -> Result<CompiledRule> {
         min_severity,
         distance_km,
         earthquake_report_scope,
+        weather_interruption_level,
         intensity_bands,
     })
 }

@@ -591,11 +591,17 @@ fn render_matched_rule(rule: &NotificationRuleSnapshot, html: &mut String) {
             sources,
             min_severity,
             fallback_radius_km,
+            interruption_level,
         } => {
             row("灾害类别", "气象预警", html);
             row("来源范围", &format_sources(sources), html);
             row("最低严重度", &min_severity.to_string(), html);
             row("坐标回退半径", &format!("{fallback_radius_km:.1} km"), html);
+            row(
+                "通知级别",
+                interruption_level_label(interruption_level.as_str()),
+                html,
+            );
         }
         NotificationRuleSnapshot::Tsunami {
             sources,

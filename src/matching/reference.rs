@@ -110,8 +110,10 @@ pub(crate) fn match_subscription(
                 };
                 band.interruption_level
             }
+            AlertRule::WeatherWarning {
+                interruption_level, ..
+            } => *interruption_level,
             AlertRule::EarthquakeReport { .. }
-            | AlertRule::WeatherWarning { .. }
             | AlertRule::Tsunami { .. }
             | AlertRule::Typhoon { .. } => bark_level(event.level),
         };

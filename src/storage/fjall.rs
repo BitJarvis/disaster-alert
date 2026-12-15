@@ -4,7 +4,7 @@ use crate::events::MatchJob;
 use crate::matching::{MatchPlan, MatchScope, PostingBlock};
 use crate::models::{
     AlertRule, DisasterCategory, DisasterEvent, IncidentCapacity, IncidentId, IncidentRecord,
-    ProviderChannel, Subscription, parse_event_epoch,
+    InterruptionLevel, ProviderChannel, Subscription, parse_event_epoch,
 };
 use crate::subscriptions::{
     CompiledSubscription, DestinationNumericId, MatchPostingKey, SubscriptionCompiler,
@@ -26,6 +26,9 @@ const MAX_CORRELATION_CANDIDATES: usize = 1_024;
 /// 一次性存量数据迁移标记：将已有订阅的气象预警最低严重度统一调整为蓝色（1）
 const WEATHER_WARNING_MIN_SEVERITY_BLUE_MIGRATION_KEY: &[u8] =
     b"migration:weather_warning_min_severity_blue_v1";
+/// 一次性存量数据迁移标记：将已有订阅的气象预警通知提醒级别初始化为静默（Passive）
+const WEATHER_WARNING_INTERRUPTION_PASSIVE_MIGRATION_KEY: &[u8] =
+    b"migration:weather_warning_interruption_level_passive_v1";
 
 #[derive(Clone)]
 pub(crate) struct FjallStorage {
@@ -848,6 +851,80 @@ impl FjallStorage {
         batch
             .commit()
             .context("failed to commit weather warning min_severity blue migration")?;
+        self.persist()?;
+        Ok(updated_count)
+    }
+
+    /// 一次性将存量活跃订阅中的气象预警通知提醒级别迁移为静默（`Passive`），
+    /// 并保持 `generation`、其余灾种规则及后续用户显式选择的提醒级别不受影响
+    pub(crate) fn migrate_weather_warning_interruption_level_to_passive(&self) -> Result<usize> {
+        let _lock = self
+            .subscription_lock
+            .lock()
+            .map_err(|error| anyhow::anyhow!("Fjall mutation lock poisoned: {error}"))?;
+        if self
+            .meta
+            .get(WEATHER_WARNING_INTERRUPTION_PASSIVE_MIGRATION_KEY)?
+            .is_some()
+        {
+            return Ok(0);
+        }
+
+        let now_ms = super::try_now_millis()?;
+        let mut updates = Vec::new();
+        for item in self.subscriptions.iter() {
+            let mut record: StoredSubscription = decode(&item.value()?)?;
+            if !record.active {
+                continue;
+            }
+            let mut has_weather_warning = false;
+            for alert in &mut record.subscription.alerts {
+                if let AlertRule::WeatherWarning {
+                    interruption_level, ..
+                } = alert
+                {
+                    *interruption_level = InterruptionLevel::Passive;
+                    has_weather_warning = true;
+                }
+            }
+            if !has_weather_warning {
+                continue;
+            }
+            record.subscription.validate().map_err(|error| {
+                anyhow::anyhow!("invalid subscription during interruption migration: {error}")
+            })?;
+            record.subscription.updated_at = now_ms;
+            let compiled = SubscriptionCompiler::compile(
+                record.id,
+                record.destination_id,
+                record.generation,
+                &record.subscription,
+            )?;
+            updates.push((record, compiled));
+        }
+
+        let updated_count = updates.len();
+        let mut batch = self.db.batch();
+        for (record, compiled) in updates {
+            batch.insert(
+                &self.subscriptions,
+                record.id.0.to_be_bytes(),
+                encode(&record)?,
+            );
+            batch.insert(
+                &self.compiled_subscriptions,
+                record.id.0.to_be_bytes(),
+                encode(&compiled)?,
+            );
+        }
+        batch.insert(
+            &self.meta,
+            WEATHER_WARNING_INTERRUPTION_PASSIVE_MIGRATION_KEY,
+            b"1",
+        );
+        batch
+            .commit()
+            .context("failed to commit weather warning interruption_level passive migration")?;
         self.persist()?;
         Ok(updated_count)
     }
@@ -2576,6 +2653,11 @@ mod tests {
                 sources,
                 min_severity: u8::try_from(1 + random.index(4)).unwrap_or(1),
                 fallback_radius_km: [80.0, 300.0, 1_000.0][random.index(3)],
+                interruption_level: [
+                    InterruptionLevel::Passive,
+                    InterruptionLevel::Active,
+                    InterruptionLevel::Critical,
+                ][random.index(3)],
             },
             DisasterCategory::Tsunami => AlertRule::Tsunami {
                 sources,
@@ -3156,6 +3238,7 @@ mod tests {
                     sources: SourceSelection::All,
                     min_severity: 2,
                     fallback_radius_km: 100.0,
+                    interruption_level: InterruptionLevel::Passive,
                 },
                 AlertRule::Tsunami {
                     sources: SourceSelection::All,
@@ -3169,6 +3252,7 @@ mod tests {
                 sources: SourceSelection::All,
                 min_severity: 3,
                 fallback_radius_km: 50.0,
+                interruption_level: InterruptionLevel::Passive,
             }],
         ))?;
         let sub_c = storage.store_subscription(make_subscription(
@@ -3181,6 +3265,7 @@ mod tests {
                 sources: SourceSelection::All,
                 min_severity: 4,
                 fallback_radius_km: 100.0,
+                interruption_level: InterruptionLevel::Passive,
             }],
         ))?;
         anyhow::ensure!(storage.deactivate_subscription(sub_d.id)?);
@@ -3306,6 +3391,7 @@ mod tests {
                 sources: SourceSelection::All,
                 min_severity: 3,
                 fallback_radius_km: 100.0,
+                interruption_level: InterruptionLevel::Passive,
             }],
         ))?;
         anyhow::ensure!(storage.migrate_weather_warning_min_severity_to_blue()? == 0);
@@ -3319,6 +3405,121 @@ mod tests {
                 ..
             })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn migrates_existing_weather_warning_interruption_level_to_passive_once() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let storage = FjallStorage::open(directory.path())?;
+        let target = || MonitoringTarget {
+            label: "上海".to_string(),
+            point: GeoPoint {
+                latitude: 31.2304,
+                longitude: 121.4737,
+            },
+            region: AdministrativeRegion {
+                province: "上海市".to_string(),
+                city: "上海市".to_string(),
+                district: String::new(),
+            },
+        };
+        let make_subscription = |device_key: &str, interruption_level: InterruptionLevel| {
+            Subscription::new(
+                NotificationDestination::Bark {
+                    base_url: "https://api.day.app".to_string(),
+                    device_key: device_key.to_string(),
+                },
+                vec![target()],
+                vec![AlertRule::WeatherWarning {
+                    sources: SourceSelection::All,
+                    min_severity: 1,
+                    fallback_radius_km: 100.0,
+                    interruption_level,
+                }],
+            )
+        };
+
+        let stored = storage.store_subscription(make_subscription(
+            "deviceWeather",
+            InterruptionLevel::Critical,
+        ))?;
+        let updated = storage.migrate_weather_warning_interruption_level_to_passive()?;
+        anyhow::ensure!(updated == 1);
+
+        let migrated = storage
+            .stored_subscription(stored.id)?
+            .context("missing migrated subscription")?;
+        let compiled = storage
+            .compiled_subscription(stored.id)?
+            .context("missing compiled migrated subscription")?;
+        anyhow::ensure!(migrated.generation == stored.generation);
+        anyhow::ensure!(matches!(
+            migrated
+                .subscription
+                .alert(DisasterCategory::WeatherWarning),
+            Some(AlertRule::WeatherWarning {
+                interruption_level: InterruptionLevel::Passive,
+                ..
+            })
+        ));
+        anyhow::ensure!(
+            compiled
+                .rules
+                .iter()
+                .find(|rule| rule.category == DisasterCategory::WeatherWarning)
+                .is_some_and(|rule| rule.weather_interruption_level == InterruptionLevel::Passive)
+        );
+
+        let source = test_source(DisasterCategory::WeatherWarning, 0);
+        let red_weather_event = DisasterEvent {
+            category: DisasterCategory::WeatherWarning,
+            channel: source.channel,
+            source: source.id.to_string(),
+            event_id: "weather-red-migrated".to_string(),
+            revision: "1".to_string(),
+            report_num: 1,
+            title: "上海市气象台发布暴雨红色预警".to_string(),
+            description: "强降雨持续".to_string(),
+            latitude: Some(31.2304),
+            longitude: Some(121.4737),
+            magnitude: None,
+            depth_km: None,
+            affected_regions: vec!["上海市".to_string()],
+            radius_km: None,
+            level: 4,
+            occurred_at: "2026-12-15T02:00:00Z".to_string(),
+            final_report: false,
+            cancel: false,
+            training: false,
+        };
+        let plan = MatchPlan::for_event(&red_weather_event)?;
+        let blocks = storage.posting_blocks(&plan)?;
+        let compiled_blocks = storage.load_compiled_blocks(&blocks)?;
+        let rows = MatchEngine::new(1)?.match_blocks(
+            Arc::new(red_weather_event.clone()),
+            blocks,
+            &compiled_blocks,
+        );
+        anyhow::ensure!(rows.len() == 1);
+        anyhow::ensure!(rows[0].interruption_level == InterruptionLevel::Passive);
+
+        // 用户后续将气象预警调整为主动提醒（Active）后，再次迁移不会覆盖
+        let updated_sub = storage.store_subscription(make_subscription(
+            "deviceWeather",
+            InterruptionLevel::Active,
+        ))?;
+        anyhow::ensure!(storage.migrate_weather_warning_interruption_level_to_passive()? == 0);
+        let blocks_after = storage.posting_blocks(&plan)?;
+        let compiled_after = storage.load_compiled_blocks(&blocks_after)?;
+        let rows_after = MatchEngine::new(1)?.match_blocks(
+            Arc::new(red_weather_event),
+            blocks_after,
+            &compiled_after,
+        );
+        anyhow::ensure!(rows_after.len() == 1);
+        anyhow::ensure!(rows_after[0].subscription_id == updated_sub.id);
+        anyhow::ensure!(rows_after[0].interruption_level == InterruptionLevel::Active);
         Ok(())
     }
 }

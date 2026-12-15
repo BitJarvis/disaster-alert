@@ -1135,6 +1135,7 @@
     const storageKey = "disaster_subscription_draft_v3";
     const legacyStorageKey = "disaster_subscription_draft_v2";
     const weatherSeverityBlueMigrationKey = "disaster_weather_min_severity_blue_v1";
+    const weatherInterruptionPassiveMigrationKey = "disaster_weather_interruption_passive_v1";
     const form = document.querySelector("#subscribe-form");
     const barkInput = document.querySelector("#bark-id");
     const barkUrlInput = document.querySelector("#bark-url");
@@ -1905,6 +1906,8 @@
       if (result.category === "weather_warning") {
         result.min_severity = Number(result.min_severity);
         result.fallback_radius_km = Number(result.fallback_radius_km);
+        const level = String(result.interruption_level || "").toLowerCase();
+        result.interruption_level = notifyLevelOrder.includes(level) ? level : "passive";
       }
       if (result.category === "tsunami") result.min_severity = Number(result.min_severity);
       if (result.category === "typhoon") result.max_center_distance_km = Number(result.max_center_distance_km);
@@ -1960,6 +1963,11 @@
       } else if (category.id === "weather_warning") {
         fallback.min_severity = numberInRange(candidate.min_severity, fallback.min_severity, 1, 4, true);
         fallback.fallback_radius_km = numberInRange(candidate.fallback_radius_km, fallback.fallback_radius_km, 1, 2000);
+        const candidateLevel = String(candidate.interruption_level || "").toLowerCase();
+        const defaultLevel = String(fallback.interruption_level || "").toLowerCase();
+        fallback.interruption_level = notifyLevelOrder.includes(candidateLevel)
+          ? candidateLevel
+          : notifyLevelOrder.includes(defaultLevel) ? defaultLevel : "passive";
       } else if (category.id === "tsunami") {
         fallback.min_severity = numberInRange(candidate.min_severity, fallback.min_severity, 1, 4, true);
       } else if (category.id === "typhoon") {
@@ -1995,17 +2003,31 @@
           <small>震中距离任一监测地点不超过此公里数。</small>
         </label>` : ""}`;
       }
-      if (category === "weather_warning") return `
+      if (category === "weather_warning") {
+        const weatherInterruptionLevel = notifyLevelOrder.includes(String(alert.interruption_level || "").toLowerCase())
+          ? String(alert.interruption_level).toLowerCase()
+          : "passive";
+        return `
         <label class="rule-field">
           <span class="rule-field-title">最低严重度</span>
           <select data-rule="min_severity" ${state}>${levelOptions(alert.min_severity)}</select>
           <small>低于此级别的气象预警不推送。</small>
         </label>
         <label class="rule-field">
+          <span class="rule-field-title">通知级别</span>
+          <select data-rule="interruption_level" ${state}>
+            <option value="passive" ${weatherInterruptionLevel === "passive" ? "selected" : ""}>静默通知（Passive）</option>
+            <option value="active" ${weatherInterruptionLevel === "active" ? "selected" : ""}>普通提醒（Active）</option>
+            <option value="critical" ${weatherInterruptionLevel === "critical" ? "selected" : ""}>重要警报（Critical）</option>
+          </select>
+          <small>默认静默（不亮屏、不响警报）；如需响铃提醒可自行调高。</small>
+        </label>
+        <label class="rule-field">
           <span class="rule-field-title">坐标回退半径</span>
           <input data-rule="fallback_radius_km" type="number" min="1" max="2000" step="1" value="${escapeHtml(alert.fallback_radius_km)}" ${state}>
           <small>行政区未命中时，按地点周边公里数匹配。</small>
         </label>`;
+      }
       if (category === "tsunami") return `
         <label class="rule-field">
           <span class="rule-field-title">最低严重度</span>
@@ -2033,7 +2055,10 @@
         const scope = ({ all: "全部", china: "中国境内", nearby: `附近 ${Number(alert.max_distance_km)} km`, china_or_nearby: `中国或附近 ${Number(alert.max_distance_km)} km` })[alert.scope] || "全部";
         return `M ≥ ${Number(alert.min_magnitude).toFixed(1)} · ${scope}`;
       }
-      if (category === "weather_warning") return `≥ ${severityLabel(alert.min_severity)} · 回退 ${Number(alert.fallback_radius_km)} km`;
+      if (category === "weather_warning") {
+        const levelSummary = ({ passive: "静默", active: "普通提醒", critical: "重要警报" })[String(alert.interruption_level || "passive").toLowerCase()] || "静默";
+        return `${levelSummary} · ≥ ${severityLabel(alert.min_severity)} · 回退 ${Number(alert.fallback_radius_km)} km`;
+      }
       if (category === "tsunami") return `≥ ${severityLabel(alert.min_severity)}`;
       if (category === "typhoon") return `中心 ${Number(alert.max_center_distance_km)} km 内`;
       return "";
@@ -2153,6 +2178,18 @@
         }
         try { localStorage.setItem(weatherSeverityBlueMigrationKey, "1"); } catch {}
       }
+      // 一次性迁移老用户浏览器草稿中的气象预警通知级别为静默（passive）
+      let migratedWeatherInterruption = false;
+      try {
+        migratedWeatherInterruption = localStorage.getItem(weatherInterruptionPassiveMigrationKey) === "1";
+      } catch {}
+      if (!migratedWeatherInterruption) {
+        const weatherRule = subscriptionDraft.alerts_by_category.weather_warning?.rule;
+        if (weatherRule && weatherRule.interruption_level !== "passive") {
+          weatherRule.interruption_level = "passive";
+        }
+        try { localStorage.setItem(weatherInterruptionPassiveMigrationKey, "1"); } catch {}
+      }
       renderDisasterGroups();
     }
 
@@ -2171,8 +2208,10 @@
       } else if (categoryId === "weather_warning") {
         const weatherRadius = numeric(rule?.fallback_radius_km);
         const weatherLevel = numeric(rule?.min_severity);
+        const weatherInterruption = String(rule?.interruption_level || "").toLowerCase();
         if (!Number.isFinite(weatherRadius) || weatherRadius < 1 || weatherRadius > 2000) return "气象预警回退半径必须在 1 到 2000 公里之间";
         if (![1, 2, 3, 4].includes(weatherLevel)) return "气象预警最低级别必须在 1 到 4 之间";
+        if (!notifyLevelOrder.includes(weatherInterruption)) return "请选择有效的气象预警通知级别";
       } else if (categoryId === "tsunami") {
         const tsunamiLevel = numeric(rule?.min_severity);
         if (![1, 2, 3, 4].includes(tsunamiLevel)) return "海啸预警最低级别必须在 1 到 4 之间";
